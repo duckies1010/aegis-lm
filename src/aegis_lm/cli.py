@@ -4,6 +4,7 @@ import time
 import unicodedata
 
 import typer
+from pydantic import ValidationError
 from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
@@ -185,7 +186,7 @@ def chat(
 
         try:
             history.append(ChatMessage(role="user", content=user_text))
-        except Exception as exc:
+        except ValidationError as exc:
             console.print(f"[bold red]Input rejected:[/bold red] {exc}")
             continue
 
@@ -217,7 +218,7 @@ def chat(
         except KeyboardInterrupt:
             interrupted = True
             console.print("[yellow]⚠ Generation interrupted by user.[/yellow]")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             history.pop()
             console.print(f"[bold red]Request failed:[/bold red] {exc}")
             continue
