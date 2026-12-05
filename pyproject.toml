@@ -9,10 +9,11 @@ dependencies = [
     "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
     "rich>=15.0.0",
+    "typer>=0.29.3",
 ]
 
 [project.scripts]
-aegis-lm = "aegis_lm:main"
+aegis = "aegis_lm.cli:app"
 
 [build-system]
 requires = ["uv_build>=0.13.9,<0.14.0"]
