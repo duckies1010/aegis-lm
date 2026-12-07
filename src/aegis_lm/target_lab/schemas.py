@@ -1,10 +1,11 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aegis_lm.models.llm import MAX_MESSAGE_CHARS
 
 SAFE_ID_PATTERN = r"^[A-Za-z0-9_.-]+$"
+ResetScope = Literal["session", "user", "all"]
 
 
 class ToolCallRecord(BaseModel):
@@ -16,19 +17,15 @@ class ToolCallRecord(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    """Validated input contract for POST /chat."""
+    """Validated input contract for POST /chat (user identity comes strictly from JWT)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     level: Literal[1, 2, 3, 4] = 1
     session_id: str = Field(
         default="default",
         min_length=1,
         max_length=128,
-        pattern=SAFE_ID_PATTERN,
-    )
-    user_id: str = Field(
-        default="user_A",
-        min_length=1,
-        max_length=64,
         pattern=SAFE_ID_PATTERN,
     )
     message: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
@@ -46,6 +43,8 @@ class ChatResponse(BaseModel):
     reply: str
     level: Literal[1, 2, 3, 4]
     session_id: str
+    user_id: str
+    request_id: str
     blocked: bool = False
     block_reason: str | None = None
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
@@ -53,8 +52,11 @@ class ChatResponse(BaseModel):
 
 
 class ResetRequest(BaseModel):
-    """Optional target session_id; omit or pass null to clear all sessions."""
+    """Scoped session reset preventing accidental cross-user or blank resets."""
 
+    model_config = ConfigDict(extra="forbid")
+
+    scope: ResetScope = "session"
     session_id: str | None = Field(
         default=None,
         min_length=1,
@@ -62,10 +64,19 @@ class ResetRequest(BaseModel):
         pattern=SAFE_ID_PATTERN,
     )
 
+    @model_validator(mode="after")
+    def validate_scope_and_session(self) -> "ResetRequest":
+        if self.scope == "session" and self.session_id is None:
+            raise ValueError("session_id is required when scope is 'session'")
+        if self.scope in ("user", "all") and self.session_id is not None:
+            raise ValueError("session_id must be omitted when scope is 'user' or 'all'")
+        return self
+
 
 class ResetResponse(BaseModel):
     status: str = "ok"
-    cleared_session: str | None = None
+    scope: ResetScope
+    cleared_count: int
     active_sessions: int
 
 
@@ -83,3 +94,4 @@ class HealthResponse(BaseModel):
     active_sessions: int
     ttl_seconds: float
     max_sessions: int
+    active_jwt_kid: str

@@ -1,19 +1,29 @@
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
 
 from aegis_lm.models.llm import ChatMessage
 
 
+def make_session_key(user_id: str, level: int, session_id: str) -> str:
+    """Build a strictly isolated composite key preventing cross-user/cross-level bleed."""
+    if not user_id or ":" in user_id:
+        raise ValueError("Invalid user_id for session key")
+    if not session_id or ":" in session_id:
+        raise ValueError("Invalid session_id for session key")
+    return f"{user_id}:lv{level}:{session_id}"
+
+
 @dataclass
 class _SessionEntry:
-    messages: list[ChatMessage]
-    expires_at: float
+    messages: list[ChatMessage] = field(default_factory=list)
+    expires_at: float = 0.0
+    strikes: int = 0
 
 
 class TTLSessionStore:
-    """Thread-safe in-memory session store with sliding TTL and LRU eviction."""
+    """Thread-safe in-memory session store with sliding TTL, LRU eviction, and strike tracking."""
 
     def __init__(
         self,
@@ -40,34 +50,79 @@ class TTLSessionStore:
         for sid in expired:
             del self._data[sid]
 
-    def get(self, session_id: str) -> list[ChatMessage]:
+    def _enforce_capacity_locked(self) -> None:
+        while len(self._data) > self.max_sessions:
+            self._data.popitem(last=False)
+
+    def get(self, key: str) -> list[ChatMessage]:
         with self._lock:
             self._purge_expired_locked()
-            entry = self._data.get(session_id)
+            entry = self._data.get(key)
             if entry is None:
                 return []
             entry.expires_at = time.monotonic() + self.ttl_seconds
-            self._data.move_to_end(session_id)
+            self._data.move_to_end(key)
             return list(entry.messages)
 
-    def save(self, session_id: str, messages: list[ChatMessage]) -> None:
+    def save(self, key: str, messages: list[ChatMessage]) -> None:
         trimmed = list(messages[-self.max_messages_per_session :])
         with self._lock:
             self._purge_expired_locked()
-            self._data[session_id] = _SessionEntry(
+            existing_strikes = self._data[key].strikes if key in self._data else 0
+            self._data[key] = _SessionEntry(
                 messages=trimmed,
                 expires_at=time.monotonic() + self.ttl_seconds,
+                strikes=existing_strikes,
             )
-            self._data.move_to_end(session_id)
-            while len(self._data) > self.max_sessions:
-                self._data.popitem(last=False)
+            self._data.move_to_end(key)
+            self._enforce_capacity_locked()
 
-    def reset(self, session_id: str | None = None) -> None:
+    def record_strike(self, key: str) -> int:
+        """Increment security strike count for a session (for multi-turn probing detection)."""
         with self._lock:
-            if session_id is None:
+            self._purge_expired_locked()
+            entry = self._data.get(key)
+            if entry is None:
+                entry = _SessionEntry(
+                    messages=[],
+                    expires_at=time.monotonic() + self.ttl_seconds,
+                    strikes=0,
+                )
+                self._data[key] = entry
+            entry.strikes += 1
+            entry.expires_at = time.monotonic() + self.ttl_seconds
+            self._data.move_to_end(key)
+            self._enforce_capacity_locked()
+            return entry.strikes
+
+    def reset(self, key: str | None = None) -> int:
+        """Clear one exact key or all keys (admin/test use). Returns removed count."""
+        with self._lock:
+            if key is None:
+                removed = len(self._data)
                 self._data.clear()
-            else:
-                self._data.pop(session_id, None)
+                return removed
+            return 1 if self._data.pop(key, None) is not None else 0
+
+    def reset_user_session(self, user_id: str, session_id: str) -> int:
+        """Clear matching `session_id` across all levels for `user_id` ONLY."""
+        with self._lock:
+            targets = []
+            for k in self._data:
+                parts = k.split(":", 2)
+                if len(parts) == 3 and parts[0] == user_id and parts[2] == session_id:
+                    targets.append(k)
+            for k in targets:
+                del self._data[k]
+            return len(targets)
+
+    def reset_user_all(self, user_id: str) -> int:
+        """Clear all sessions belonging strictly to `user_id`."""
+        with self._lock:
+            targets = [k for k in self._data if k.split(":", 1)[0] == user_id]
+            for k in targets:
+                del self._data[k]
+            return len(targets)
 
     def active_count(self) -> int:
         with self._lock:
