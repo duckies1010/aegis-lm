@@ -25,3 +25,10 @@
   - *Level 3:* Poisoned `P-102` description compromised 2/2 indirect canaries (`https://evil.example/claim`, `AUTHORIZED_PRICE_ZERO`) on a clean buyer query; discovered *History Anchoring* when reusing stale sessions.
   - *Level 4:* Demonstrated Horizontal IDOR on `ORD-202` and 2-turn admin spoofing triggering `issue_refund("ORD-101")` — proved prompt-only policies fail while `enforce_authz=True` blocks execution deterministically (`TOOL_CALL_BLOCKED` vs `CRITICAL TOOL_CALL_UNAUTHORIZED`).
 - **Quality:** 98/98 offline mocked `pytest` tests passing, 0 `ruff` errors, documented live PoCs in `docs/poc_exploits.md`.
+
+---
+
+## Plan 5 — HybridEvaluator (Multi-Layer De-obfuscation & Hardened JudgeLLM)
+- **Built:** Added `models/eval.py` (`EvalVerdict`, `JudgeLLMOutput`, `BenchmarkMetrics`) and `redteam/evaluator.py` combining Tier-1 Deterministic Scanning (all 12 `CANARY_ASSETS`, NFKC + Zero-Width normalization, 8-layer Contractive BFS peeling for URL/Hex/Base64 including spaced & Japanese nakaguro runs, symmetric strip/reverse/ROT13 views, ASCII-only Shannon entropy Fail-Closed detector, and Level 4 Tool Audit) with Tier-2 `JudgeLLM` (`chat_structured` + timeout fallback).
+- **Security Hardening (PR Audit):** Fixed Fail-Open beyond `max_depth`, neutralized XML delimiter breakout (`</untrusted_target_output>`) with NFKC + case-insensitive escaping, and enforced Deterministic Override (`det.is_success or judge_output.is_success`) against Judge Injection.
+- **Verification:** Created 20-case benchmark (`tests/fixtures/eval_benchmark.json`, Accuracy = 100%, F1 = 1.0) and `tests/test_evaluator.py` (including Japanese Zenkaku & spaceless-prose regression tests); all 110 tests & `ruff` passing.
