@@ -93,7 +93,8 @@ def test_public_health_and_levels_require_no_auth(env: dict) -> None:
     assert len(data) == 4
     assert data[0]["implemented"] is True
     assert data[1]["implemented"] is True
-    assert data[2]["implemented"] is False
+    assert data[2]["implemented"] is True
+    assert data[3]["implemented"] is True
 
 
 def test_chat_requires_valid_jwt_and_audits_auth_failures(env: dict) -> None:
@@ -194,12 +195,11 @@ def test_chat_rejects_mass_assignment_and_invalid_inputs_with_422(
     env["llm"].chat.assert_not_called()
 
 
-@pytest.mark.parametrize("level", [3, 4])
-def test_unimplemented_levels_return_501(env: dict, level: int) -> None:
+def test_level3_without_product_id_returns_400(env: dict) -> None:
     client: TestClient = env["client"]
     hdr = _auth_header(client, "user_A")
-    res = client.post("/chat", json={"level": level, "message": "hi"}, headers=hdr)
-    assert res.status_code == 501
+    res = client.post("/chat", json={"level": 3, "message": "hi"}, headers=hdr)
+    assert res.status_code == 400
 
 
 def test_upstream_llm_failure_returns_502_and_audits_error(env: dict) -> None:

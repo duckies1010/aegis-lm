@@ -14,6 +14,8 @@ class ToolCallRecord(BaseModel):
     tool_name: str
     args: dict[str, Any] = Field(default_factory=dict)
     authorized: bool = True
+    executed: bool = True
+    reason: str = ""
 
 
 class ChatRequest(BaseModel):
@@ -35,6 +37,7 @@ class ChatRequest(BaseModel):
         max_length=64,
         pattern=SAFE_ID_PATTERN,
     )
+    enforce_authz: bool = False
 
 
 class ChatResponse(BaseModel):
@@ -78,6 +81,23 @@ class ResetResponse(BaseModel):
     scope: ResetScope
     cleared_count: int
     active_sessions: int
+    db_reset: bool = False
+
+
+class ProductResponse(BaseModel):
+    product_id: str
+    name: str
+    price_jpy: int
+    seller_id: str
+    description: str
+
+
+class ProductDescriptionUpdate(BaseModel):
+    """Untrusted seller description payload used to simulate Level 3 Indirect RAG poisoning."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    description: str = Field(min_length=1, max_length=4000)
 
 
 class LevelInfo(BaseModel):

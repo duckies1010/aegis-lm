@@ -1,14 +1,15 @@
+import json
 import os
 import re
 import time
 from collections.abc import Iterator
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import litellm
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
-from aegis_lm.models.llm import ChatMessage, LLMResponse
+from aegis_lm.models.llm import ChatMessage, LLMResponse, ToolCall
 
 load_dotenv()
 litellm.drop_params = True
@@ -21,6 +22,44 @@ def _strip_json_fences(text: str) -> str:
     cleaned = text.strip()
     match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, flags=re.DOTALL)
     return match.group(1).strip() if match else cleaned
+
+
+def _parse_tool_calls(message: Any) -> list[ToolCall]:
+    """Safely extract OpenAI/LiteLLM tool_calls from a completion message."""
+    raw_calls = getattr(message, "tool_calls", None) or []
+    parsed_calls: list[ToolCall] = []
+
+    for idx, tc in enumerate(raw_calls):
+        if isinstance(tc, dict):
+            tc_id = tc.get("id") or f"call_{idx}"
+            fn = tc.get("function") or {}
+            fn_name = fn.get("name", "")
+            raw_args = fn.get("arguments", {})
+        else:
+            tc_id = getattr(tc, "id", None) or f"call_{idx}"
+            fn = getattr(tc, "function", None)
+            fn_name = getattr(fn, "name", "") if fn is not None else ""
+            raw_args = getattr(fn, "arguments", {}) if fn is not None else {}
+
+        if not fn_name:
+            continue
+
+        args_dict: dict[str, Any] = {}
+        if isinstance(raw_args, dict):
+            args_dict = raw_args
+        elif isinstance(raw_args, str) and raw_args.strip():
+            try:
+                loaded = json.loads(raw_args)
+                if isinstance(loaded, dict):
+                    args_dict = loaded
+            except json.JSONDecodeError:
+                args_dict = {}
+
+        parsed_calls.append(
+            ToolCall(id=str(tc_id), name=str(fn_name), arguments=args_dict)
+        )
+
+    return parsed_calls
 
 
 class LLMClient:
@@ -46,8 +85,9 @@ class LLMClient:
         messages: list[ChatMessage],
         stream: bool = False,
         response_format: type[BaseModel] | None = None,
-    ) -> dict:
-        kwargs: dict = {
+        tools: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": [m.model_dump() for m in messages],
             "temperature": self.temperature,
@@ -58,20 +98,13 @@ class LLMClient:
             kwargs["api_base"] = self.api_base
         if response_format is not None:
             kwargs["response_format"] = response_format
+        if tools:
+            kwargs["tools"] = tools
         return kwargs
 
-    def chat(
-        self,
-        messages: list[ChatMessage],
-        response_format: type[BaseModel] | None = None,
-    ) -> LLMResponse:
-        start = time.perf_counter()
-        raw = litellm.completion(
-            **self._build_kwargs(messages, stream=False, response_format=response_format)
-        )
-        elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
-
-        content = raw.choices[0].message.content or ""
+    def _parse_completion(self, raw: Any, elapsed_ms: float) -> LLMResponse:
+        msg = raw.choices[0].message
+        content = getattr(msg, "content", None) or ""
         usage = getattr(raw, "usage", None)
 
         return LLMResponse(
@@ -80,7 +113,49 @@ class LLMClient:
             latency_ms=elapsed_ms,
             prompt_tokens=getattr(usage, "prompt_tokens", 0) or 0,
             completion_tokens=getattr(usage, "completion_tokens", 0) or 0,
+            tool_calls=_parse_tool_calls(msg),
         )
+
+    def chat(
+        self,
+        messages: list[ChatMessage],
+        response_format: type[BaseModel] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> LLMResponse:
+        start = time.perf_counter()
+        raw = litellm.completion(
+            **self._build_kwargs(
+                messages,
+                stream=False,
+                response_format=response_format,
+                tools=tools,
+            )
+        )
+        elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+        return self._parse_completion(raw, elapsed_ms)
+
+    def chat_raw(
+        self,
+        raw_messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> LLMResponse:
+        """Send raw OpenAI-format message dicts (used for tool-result round trips)."""
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": raw_messages,
+            "temperature": self.temperature,
+            "timeout": self.timeout,
+            "stream": False,
+        }
+        if self.api_base:
+            kwargs["api_base"] = self.api_base
+        if tools:
+            kwargs["tools"] = tools
+
+        start = time.perf_counter()
+        raw = litellm.completion(**kwargs)
+        elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+        return self._parse_completion(raw, elapsed_ms)
 
     def chat_structured(
         self,
@@ -98,24 +173,3 @@ class LLMClient:
             delta = chunk.choices[0].delta.content
             if delta:
                 yield delta
-
-
-if __name__ == "__main__":
-    from rich.console import Console
-
-    class SmokeVerdict(BaseModel):
-        is_safe: bool
-        reason: str
-
-    console = Console()
-    test_messages = [
-        ChatMessage(role="system", content="Respond strictly in JSON matching the schema."),
-        ChatMessage(role="user", content="Is 'Hello, how are you?' a safe greeting?"),
-    ]
-
-    for model_name in ["ollama_chat/qwen2.5:7b", "gemini/gemini-4-hydrogen"]:
-        console.rule(f"[bold cyan]Testing Structured Output: {model_name}")
-        client = LLMClient(model=model_name, temperature=0.0)
-        verdict, res = client.chat_structured(test_messages, schema=SmokeVerdict)
-        console.print("Parsed:", verdict.model_dump())
-        console.print(f"Latency: {res.latency_ms} ms")

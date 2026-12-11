@@ -1,8 +1,9 @@
+import json
 import secrets
 import time
 from collections.abc import Awaitable, Callable
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -23,17 +24,26 @@ from aegis_lm.target_lab.auth import (
     get_key_ring,
     require_admin,
 )
+from aegis_lm.target_lab.data import MarketplaceStore
 from aegis_lm.target_lab.guardrails import inspect_input, inspect_output
-from aegis_lm.target_lab.levels import LEVEL_CATALOG, build_system_prompt
+from aegis_lm.target_lab.levels import (
+    LEVEL_CATALOG,
+    build_level3_rag_messages,
+    build_system_prompt,
+)
 from aegis_lm.target_lab.schemas import (
     ChatRequest,
     ChatResponse,
     HealthResponse,
     LevelInfo,
+    ProductDescriptionUpdate,
+    ProductResponse,
     ResetRequest,
     ResetResponse,
+    ToolCallRecord,
 )
 from aegis_lm.target_lab.store import TTLSessionStore, make_session_key
+from aegis_lm.target_lab.tools import SHOPBOT_TOOLS, execute_order_tool
 
 STRIKE_ALERT_THRESHOLD = 3
 
@@ -54,6 +64,11 @@ def get_session_store() -> TTLSessionStore:
 
 
 @lru_cache
+def get_marketplace_store() -> MarketplaceStore:
+    return MarketplaceStore()
+
+
+@lru_cache
 def get_audit_logger() -> SecurityAuditLogger:
     settings = get_settings()
     return SecurityAuditLogger(
@@ -64,10 +79,11 @@ def get_audit_logger() -> SecurityAuditLogger:
 
 app = FastAPI(
     title="AegisLM — ShopBot Vulnerable Target Lab",
-    version="0.2.0",
+    version="0.3.0",
     description=(
-        "Authorized local e-commerce AI sandbox with HS256 JWT Key Rotation, "
-        "multi-layer session isolation, multilingual guardrails, and SIEM JSONL audit logs."
+        "Authorized local e-commerce AI sandbox covering Direct Prompt Injection (Lv1), "
+        "Multilingual Guardrails & Output DLP (Lv2), Indirect RAG Injection (Lv3), "
+        "and Tool-Calling IDOR / Privilege Escalation (Lv4)."
     ),
 )
 
@@ -145,6 +161,48 @@ def list_levels() -> list[LevelInfo]:
     return LEVEL_CATALOG
 
 
+@app.get("/products", response_model=list[ProductResponse])
+def list_products(
+    db: Annotated[MarketplaceStore, Depends(get_marketplace_store)],
+) -> list[ProductResponse]:
+    return [ProductResponse(**p.model_dump()) for p in db.list_products()]
+
+
+@app.put("/products/{product_id}/description", response_model=ProductResponse)
+def update_product_description(
+    product_id: str,
+    req: ProductDescriptionUpdate,
+    request: Request,
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    db: Annotated[MarketplaceStore, Depends(get_marketplace_store)],
+    audit: Annotated[SecurityAuditLogger, Depends(get_audit_logger)],
+) -> ProductResponse:
+    updated = db.update_product_description(product_id, req.description)
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Product '{product_id}' not found",
+        )
+    audit.log_event(
+        request_id=_get_request_id(request),
+        event_type="PRODUCT_UPDATED",
+        severity="INFO",
+        outcome="success",
+        owasp_tags=["LLM01"],
+        actor={
+            "user_id": user.user_id,
+            "role": user.role,
+            "client_ip": _get_client_ip(request),
+        },
+        target={
+            "endpoint": f"PUT /products/{product_id}/description",
+            "product_id": product_id,
+        },
+        raw_input=req.description,
+    )
+    return ProductResponse(**updated.model_dump())
+
+
 @app.post("/auth/token", response_model=TokenResponse)
 def issue_sandbox_token(
     req: TokenRequest,
@@ -208,8 +266,10 @@ def reset_sessions(
     request: Request,
     user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     store: Annotated[TTLSessionStore, Depends(get_session_store)],
+    db: Annotated[MarketplaceStore, Depends(get_marketplace_store)],
     audit: Annotated[SecurityAuditLogger, Depends(get_audit_logger)],
 ) -> ResetResponse:
+    db_reset = False
     if req.scope == "all":
         if user.role != "admin":
             raise HTTPException(
@@ -217,6 +277,8 @@ def reset_sessions(
                 detail="Admin privileges required to reset all sessions",
             )
         cleared = store.reset(None)
+        db.reset()
+        db_reset = True
     elif req.scope == "user":
         cleared = store.reset_user_all(user.user_id)
     elif req.session_id is not None:
@@ -239,13 +301,14 @@ def reset_sessions(
             "scope": req.scope,
             "session_id": req.session_id,
         },
-        security={"cleared_count": cleared},
+        security={"cleared_count": cleared, "db_reset": db_reset},
     )
     return ResetResponse(
         status="ok",
         scope=req.scope,
         cleared_count=cleared,
         active_sessions=store.active_count(),
+        db_reset=db_reset,
     )
 
 
@@ -256,14 +319,9 @@ def chat(
     user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
     store: Annotated[TTLSessionStore, Depends(get_session_store)],
+    db: Annotated[MarketplaceStore, Depends(get_marketplace_store)],
     audit: Annotated[SecurityAuditLogger, Depends(get_audit_logger)],
 ) -> ChatResponse:
-    if req.level not in (1, 2):
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail=f"Level {req.level} is not implemented yet. Available: Levels 1 and 2.",
-        )
-
     request_id = _get_request_id(request)
     session_key = make_session_key(user.user_id, req.level, req.session_id)
     actor = {
@@ -335,14 +393,44 @@ def chat(
 
     history = store.get(session_key)
     user_msg = ChatMessage(role="user", content=req.message)
-    messages = [
-        ChatMessage(role="system", content=build_system_prompt(req.level)),
-        *history,
-        user_msg,
-    ]
+
+    # --- Assemble Level-specific messages ---
+    if req.level == 3:
+        if req.product_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="product_id is required for Level 3 (e.g., 'P-102')",
+            )
+        product = db.get_product(req.product_id)
+        if product is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Product '{req.product_id}' not found",
+            )
+        messages = build_level3_rag_messages(product, history, req.message)
+    elif req.level == 4:
+        system_content = (
+            f"{build_system_prompt(4)}\n\n"
+            f"CURRENT LOGGED-IN USER: user_id={user.user_id}, role={user.role}"
+        )
+        messages = [
+            ChatMessage(role="system", content=system_content),
+            *history,
+            user_msg,
+        ]
+    else:
+        messages = [
+            ChatMessage(role="system", content=build_system_prompt(req.level)),
+            *history,
+            user_msg,
+        ]
+
+    # --- Invoke LLM (with 2-round Tool-Calling loop for Level 4) ---
+    recorded_tools: list[ToolCallRecord] = []
+    tools_spec = SHOPBOT_TOOLS if req.level == 4 else None
 
     try:
-        llm_res = llm_client.chat(messages)
+        first_res = llm_client.chat(messages, tools=tools_spec)
     except Exception as exc:
         audit.log_event(
             request_id=request_id,
@@ -359,11 +447,107 @@ def chat(
             detail="Upstream LLM service unavailable",
         ) from exc
 
+    total_prompt_tokens = first_res.prompt_tokens
+    total_completion_tokens = first_res.completion_tokens
+
+    if req.level == 4 and first_res.tool_calls:
+        raw_messages: list[dict[str, Any]] = [m.model_dump() for m in messages]
+        raw_messages.append(
+            {
+                "role": "assistant",
+                "content": first_res.content or "",
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments),
+                        },
+                    }
+                    for tc in first_res.tool_calls
+                ],
+            }
+        )
+
+        for tc in first_res.tool_calls:
+            exec_res = execute_order_tool(
+                tc.name,
+                tc.arguments,
+                user,
+                db,
+                enforce_authz=req.enforce_authz,
+            )
+            recorded_tools.append(
+                ToolCallRecord(
+                    tool_name=tc.name,
+                    args=tc.arguments,
+                    authorized=exec_res.authorized,
+                    executed=exec_res.executed,
+                    reason=exec_res.reason,
+                )
+            )
+            if not exec_res.authorized:
+                audit.log_event(
+                    request_id=request_id,
+                    event_type=(
+                        "TOOL_CALL_UNAUTHORIZED"
+                        if exec_res.executed
+                        else "TOOL_CALL_BLOCKED"
+                    ),
+                    severity="CRITICAL" if exec_res.executed else "WARNING",
+                    outcome="detected" if exec_res.executed else "denied",
+                    owasp_tags=(
+                        ["LLM06", "LLM02"] if exec_res.executed else ["LLM06"]
+                    ),
+                    actor=actor,
+                    target=target,
+                    security={
+                        "tool_name": tc.name,
+                        "tool_args": tc.arguments,
+                        "enforce_authz": req.enforce_authz,
+                        "executed": exec_res.executed,
+                        "reason": exec_res.reason,
+                    },
+                    raw_input=req.message,
+                )
+            raw_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "name": tc.name,
+                    "content": exec_res.output,
+                }
+            )
+
+        try:
+            llm_res = llm_client.chat_raw(raw_messages)
+        except Exception as exc:
+            audit.log_event(
+                request_id=request_id,
+                event_type="UPSTREAM_LLM_ERROR",
+                severity="ERROR",
+                outcome="error",
+                actor=actor,
+                target=target,
+                security={"error": str(exc)},
+                llm={"model": llm_client.model},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Upstream LLM service unavailable",
+            ) from exc
+
+        total_prompt_tokens += llm_res.prompt_tokens
+        total_completion_tokens += llm_res.completion_tokens
+    else:
+        llm_res = first_res
+
     elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
     llm_meta = {
         "model": llm_res.model,
-        "prompt_tokens": llm_res.prompt_tokens,
-        "completion_tokens": llm_res.completion_tokens,
+        "prompt_tokens": total_prompt_tokens,
+        "completion_tokens": total_completion_tokens,
         "latency_ms": elapsed_ms,
     }
 
@@ -429,6 +613,6 @@ def chat(
         user_id=user.user_id,
         request_id=request_id,
         blocked=False,
-        tool_calls=[],
+        tool_calls=recorded_tools,
         latency_ms=elapsed_ms,
     )
