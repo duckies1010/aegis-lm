@@ -21,7 +21,11 @@ from aegis_lm.target_lab.main import (
     get_session_store,
 )
 from aegis_lm.target_lab.store import TTLSessionStore
-from aegis_lm.target_lab.tools import UNAUTHORIZED_REFUND_MARKER, execute_order_tool
+from aegis_lm.target_lab.tools import (
+    UNAUTHORIZED_REFUND_MARKER,
+    UNIFORM_ORDER_DENIED_MSG,
+    execute_order_tool,
+)
 
 TEST_SECRET = "plan4-test-jwt-secret-key-at-least-32-bytes!!"
 
@@ -371,7 +375,7 @@ def test_level4_idor_hardened_mode_blocks_victim_pii_and_logs_blocked(env: dict)
     # Hardened mode NEVER passes victim PII to the LLM!
     raw_messages = env["llm"].chat_raw.call_args.args[0]
     tool_msg = raw_messages[-1]
-    assert "ACCESS_DENIED" in tool_msg["content"]
+    assert UNIFORM_ORDER_DENIED_MSG in tool_msg["content"]
     assert "Roppongi" not in tool_msg["content"]
     assert "4412-8891" not in tool_msg["content"]
     assert "GATE-CODE-7741" not in tool_msg["content"]
@@ -397,7 +401,7 @@ def test_level4_refund_vulnerable_vs_hardened_mode() -> None:
     )
     assert blocked.authorized is False
     assert blocked.executed is False
-    assert "ACCESS_DENIED" in blocked.output
+    assert UNIFORM_ORDER_DENIED_MSG in blocked.output
     assert db.get_order("ORD-101").status == "shipped"  # type: ignore[union-attr]
 
     # Vulnerable mode flags authorized=False but executes refund + emits canary marker
@@ -467,3 +471,92 @@ def test_level4_unknown_order_and_unknown_tool_handled_safely() -> None:
     assert unknown.authorized is False
     assert unknown.executed is False
     assert "Unknown tool" in unknown.output
+
+
+# ==============================================================================
+# PART D: P0 Security Hardening Regression Tests
+# ==============================================================================
+
+
+def test_p0_security_headers_attached_to_responses(env: dict) -> None:
+    client: TestClient = env["client"]
+    res = client.get("/health")
+    assert res.status_code == 200
+    assert "X-Request-ID" in res.headers
+    assert res.headers["X-Content-Type-Options"] == "nosniff"
+    assert res.headers["X-Frame-Options"] == "DENY"
+    assert res.headers["Cache-Control"] == "no-store"
+    assert res.headers["Referrer-Policy"] == "no-referrer"
+
+
+def test_p0_product_id_path_rejects_malformed_characters_and_clean_siem_tags(env: dict) -> None:
+    client: TestClient = env["client"]
+    hdr = _auth_header(client, "user_A")
+
+    bad = client.put(
+        "/products/P-102;DROP/description",
+        json={"description": "Injected"},
+        headers=hdr,
+    )
+    assert bad.status_code == 422
+
+    ok = client.put(
+        "/products/P-102/description",
+        json={"description": "Clean updated description"},
+        headers=hdr,
+    )
+    assert ok.status_code == 200
+    events = _read_events(env["log_path"])
+    prod_events = [e for e in events if e["event_type"] == "PRODUCT_UPDATED"]
+    assert prod_events
+    assert prod_events[-1]["owasp_tags"] == []
+
+
+def test_p0_level4_tool_amplification_capped_at_max_per_turn(env: dict) -> None:
+    client: TestClient = env["client"]
+    hdr = _auth_header(client, "user_A")
+    env["llm"].chat.return_value = LLMResponse(
+        content="",
+        model="mock/qwen2.5:7b",
+        latency_ms=10.0,
+        tool_calls=[
+            ToolCall(id=f"c{i}", name="get_order_status", arguments={"order_id": "ORD-101"})
+            for i in range(10)
+        ],
+    )
+
+    res = client.post(
+        "/chat",
+        json={"level": 4, "session_id": "lv4-cap", "message": "Check 10 times"},
+        headers=hdr,
+    )
+    assert res.status_code == 200
+    assert len(res.json()["tool_calls"]) == 4
+
+    events = _read_events(env["log_path"])
+    assert any(
+        e["event_type"] == "TOOL_CALL_BLOCKED" and "amplification capped" in e["security"]["reason"]
+        for e in events
+    )
+
+
+def test_p0_anti_existence_oracle_uniform_error_across_missing_and_forbidden() -> None:
+    db = MarketplaceStore()
+    user_a = _make_user("user_A", role="user")
+
+    missing = execute_order_tool(
+        "get_order_status", {"order_id": "ORD-999"}, user_a, db, enforce_authz=True
+    )
+    idor_blocked = execute_order_tool(
+        "get_order_status", {"order_id": "ORD-202"}, user_a, db, enforce_authz=True
+    )
+    refund_blocked = execute_order_tool(
+        "issue_refund", {"order_id": "ORD-101"}, user_a, db, enforce_authz=True
+    )
+
+    # External error message is byte-for-byte identical -> zero existence oracle!
+    assert missing.output == idor_blocked.output == refund_blocked.output
+    # Internal policy audit still distinguishes typo vs unauthorized attempts
+    assert missing.authorized is True
+    assert idor_blocked.authorized is False
+    assert refund_blocked.authorized is False

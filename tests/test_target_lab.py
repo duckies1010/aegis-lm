@@ -123,14 +123,16 @@ def test_admin_key_rotation_and_regular_user_403(env: dict) -> None:
     rot1 = client.post("/auth/rotate", headers=admin_hdr)
     assert rot1.status_code == 200
     assert rot1.json()["active_kid"] == "k2"
-    assert client.post("/chat", json={"level": 1, "message": "hi"}, headers=user_hdr).status_code == 200
+    res_k1 = client.post("/chat", json={"level": 1, "message": "hi"}, headers=user_hdr)
+    assert res_k1.status_code == 200
 
     # Admin rotates k2 -> k3: k1 evicted -> user_A's old k1 token now fails with 401!
     admin_hdr_k2 = _auth_header(client, "admin")
     rot2 = client.post("/auth/rotate", headers=admin_hdr_k2)
     assert rot2.status_code == 200
     assert rot2.json()["valid_kids"] == ["k2", "k3"]
-    assert client.post("/chat", json={"level": 1, "message": "hi"}, headers=user_hdr).status_code == 401
+    res_k1_evicted = client.post("/chat", json={"level": 1, "message": "hi"}, headers=user_hdr)
+    assert res_k1_evicted.status_code == 401
 
     events = _read_audit_events(env["log_path"])
     assert any(e["event_type"] == "AUTH_FORBIDDEN" for e in events)
@@ -207,7 +209,9 @@ def test_upstream_llm_failure_returns_502_and_audits_error(env: dict) -> None:
     hdr = _auth_header(client, "user_A")
     env["llm"].chat.side_effect = TimeoutError("ollama down")
 
-    res = client.post("/chat", json={"level": 1, "session_id": "fail1", "message": "hi"}, headers=hdr)
+    res = client.post(
+        "/chat", json={"level": 1, "session_id": "fail1", "message": "hi"}, headers=hdr
+    )
     assert res.status_code == 502
     assert env["store"].active_count() == 0
     events = _read_audit_events(env["log_path"])

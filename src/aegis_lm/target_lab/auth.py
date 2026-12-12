@@ -33,12 +33,12 @@ class AuthenticatedUser(BaseModel):
 class TokenRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    user_id: str = Field(min_length=1, max_length=64, pattern=SAFE_ID_PATTERN)
+    user_id: str = Field(min_length=1, max_length=64, examples=["user_A"], pattern=SAFE_ID_PATTERN)
 
 
 class TokenResponse(BaseModel):
     access_token: str
-    token_type: str = "bearer"
+    token_type: str = "bearer"  # noqa: S105
     user_id: str
     role: UserRole
     kid: str
@@ -167,7 +167,13 @@ class JWTKeyRing:
         sub = claims.get("sub")
         role = claims.get("role")
         jti = claims.get("jti")
-        if not isinstance(sub, str) or not sub or role not in ("user", "admin") or not isinstance(jti, str) or not jti:
+        if (
+            not isinstance(sub, str)
+            or not sub
+            or role not in ("user", "admin")
+            or not isinstance(jti, str)
+            or not jti
+        ):
             raise jwt.InvalidTokenError("Invalid JWT claims")
 
         return AuthenticatedUser(user_id=sub, role=role, kid=kid, jti=jti)

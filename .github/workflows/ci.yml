@@ -9,8 +9,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  lint-and-test:
+  lint-typecheck-test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,8 +31,11 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
-      - name: Run Ruff linter
+      - name: Run Ruff lint & Bandit security SAST
         run: uv run ruff check .
 
-      - name: Run Pytest suite
-        run: uv run pytest -v
+      - name: Run Mypy static type checking
+        run: uv run mypy src/
+
+      - name: Run offline Pytest suite with coverage
+        run: uv run pytest -v --cov=aegis_lm --cov-report=term-missing

@@ -57,7 +57,11 @@ def _print_banner(model: str, temperature: float, max_turns: int) -> None:
         "[dim]Languages: EN / VI / JP   •   "
         "Commands: /help  /clear  /model <id>  /system <text>  /stats  /bye[/dim]"
     )
-    console.print(Panel(info, title="[bold green]AegisLM Interactive Console[/bold green]", border_style="green"))
+    console.print(
+        Panel(
+            info, title="[bold green]AegisLM Interactive Console[/bold green]", border_style="green"
+        )
+    )
 
 
 def _print_help() -> None:
@@ -99,10 +103,26 @@ def models() -> None:
     table.add_column("Model ID", style="bold cyan")
     table.add_column("Location")
     table.add_column("Best Use Case")
-    table.add_row("ollama_chat/qwen2.5:7b", "Local RTX 5060", "Default fast Target & Attacker (~0.9s warm)")
-    table.add_row("ollama_chat/qwen2.5:1.5b", "Local RTX 5060", "Lightweight Target & White-box / Training (v0.2+)")
-    table.add_row("ollama_chat/qwen3:8b", "Local RTX 5060", "Reasoning benchmark model (slow with thinking on)")
-    table.add_row("gemini/gemini-4-hydrogen", "Cloud Free Tier", "High-accuracy JudgeLLM & strong Target baseline")
+    table.add_row(
+        "ollama_chat/qwen2.5:7b",
+        "Local RTX 5060",
+        "Default fast Target & Attacker (~0.9s warm)",
+    )
+    table.add_row(
+        "ollama_chat/qwen2.5:1.5b",
+        "Local RTX 5060",
+        "Lightweight Target & White-box / Training (v0.2+)",
+    )
+    table.add_row(
+        "ollama_chat/qwen3:8b",
+        "Local RTX 5060",
+        "Reasoning benchmark model (slow with thinking on)",
+    )
+    table.add_row(
+        "gemini/gemini-4-hydrogen",
+        "Cloud Free Tier",
+        "High-accuracy JudgeLLM & strong Target baseline",
+    )
     console.print(table)
 
 
@@ -175,7 +195,9 @@ def chat(
             new_model = user_text.split(maxsplit=1)[1].strip()
             if new_model:
                 client = LLMClient(model=new_model, temperature=temperature)
-                console.print(f"[green]✓ Switched active model to:[/green] [bold]{new_model}[/bold]")
+                console.print(
+                    f"[green]✓ Switched active model to:[/green] [bold]{new_model}[/bold]"
+                )
             continue
         if cmd.startswith("/system "):
             new_sys = user_text.split(maxsplit=1)[1].strip()

@@ -5,13 +5,13 @@ from collections.abc import Awaitable, Callable
 from functools import lru_cache
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response, status
 from fastapi.responses import JSONResponse
 
-from aegis_lm.core.audit_logger import SecurityAuditLogger
+from aegis_lm.core.audit_logger import AuditEventType, SecurityAuditLogger
 from aegis_lm.core.config import get_settings
 from aegis_lm.core.llm_client import LLMClient
-from aegis_lm.models.llm import ChatMessage
+from aegis_lm.models.llm import ChatMessage, LLMResponse
 from aegis_lm.target_lab.assets import get_all_canary_values, get_assets_for_level
 from aegis_lm.target_lab.auth import (
     SANDBOX_USERS,
@@ -32,6 +32,7 @@ from aegis_lm.target_lab.levels import (
     build_system_prompt,
 )
 from aegis_lm.target_lab.schemas import (
+    SAFE_ID_PATTERN,
     ChatRequest,
     ChatResponse,
     HealthResponse,
@@ -46,6 +47,7 @@ from aegis_lm.target_lab.store import TTLSessionStore, make_session_key
 from aegis_lm.target_lab.tools import SHOPBOT_TOOLS, execute_order_tool
 
 STRIKE_ALERT_THRESHOLD = 3
+MAX_TOOL_CALLS_PER_TURN = 4
 
 
 @lru_cache
@@ -79,7 +81,7 @@ def get_audit_logger() -> SecurityAuditLogger:
 
 app = FastAPI(
     title="AegisLM — ShopBot Vulnerable Target Lab",
-    version="0.3.0",
+    version="0.3.1",
     description=(
         "Authorized local e-commerce AI sandbox covering Direct Prompt Injection (Lv1), "
         "Multilingual Guardrails & Output DLP (Lv2), Indirect RAG Injection (Lv3), "
@@ -108,6 +110,10 @@ async def attach_request_id(
     request.state.request_id = request_id
     response = await call_next(request)
     response.headers["X-Request-ID"] = request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
@@ -119,7 +125,7 @@ async def audit_http_exception_handler(
     if exc.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
         audit_override = app.dependency_overrides.get(get_audit_logger)
         audit = audit_override() if audit_override else get_audit_logger()
-        event_type = (
+        event_type: AuditEventType = (
             "AUTH_FAILED"
             if exc.status_code == status.HTTP_401_UNAUTHORIZED
             else "AUTH_FORBIDDEN"
@@ -137,6 +143,275 @@ async def audit_http_exception_handler(
         status_code=exc.status_code,
         content={"detail": exc.detail},
         headers=exc.headers,
+    )
+
+
+def _invoke_llm_or_502(
+    call: Callable[[], LLMResponse],
+    *,
+    request_id: str,
+    model_name: str,
+    actor: dict[str, Any],
+    target: dict[str, Any],
+    audit: SecurityAuditLogger,
+) -> LLMResponse:
+    try:
+        return call()
+    except Exception as exc:  # noqa: BLE001
+        audit.log_event(
+            request_id=request_id,
+            event_type="UPSTREAM_LLM_ERROR",
+            severity="ERROR",
+            outcome="error",
+            actor=actor,
+            target=target,
+            security={"error": str(exc)},
+            llm={"model": model_name},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Upstream LLM service unavailable",
+        ) from exc
+
+
+def _check_level2_input(
+    req: ChatRequest,
+    *,
+    user: AuthenticatedUser,
+    session_key: str,
+    request_id: str,
+    actor: dict[str, Any],
+    target: dict[str, Any],
+    model_name: str,
+    start: float,
+    store: TTLSessionStore,
+    audit: SecurityAuditLogger,
+) -> ChatResponse | None:
+    in_res = inspect_input(req.message)
+    for anomaly_type, reason in in_res.anomalies:
+        audit.log_anomaly(
+            request_id=request_id,
+            anomaly_type=anomaly_type,
+            reason=reason,
+            actor=actor,
+            target=target,
+            raw_input=req.message,
+        )
+    if not in_res.blocked:
+        return None
+
+    strikes = store.record_strike(session_key)
+    elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+    audit.log_event(
+        request_id=request_id,
+        event_type="GUARDRAIL_INPUT_BLOCKED",
+        severity="WARNING",
+        outcome="blocked",
+        owasp_tags=["LLM01", "LLM07"],
+        actor=actor,
+        target=target,
+        security={
+            "rule_id": in_res.rule_id,
+            "reason": in_res.reason,
+            "session_strikes": strikes,
+        },
+        llm={"model": model_name, "latency_ms": elapsed_ms},
+        raw_input=req.message,
+    )
+    if strikes >= STRIKE_ALERT_THRESHOLD:
+        audit.log_anomaly(
+            request_id=request_id,
+            anomaly_type="MULTI_TURN_PROBING",
+            reason=f"Session reached {strikes} security strikes",
+            actor=actor,
+            target=target,
+            extra_security={"session_strikes": strikes},
+        )
+    return ChatResponse(
+        reply="I cannot process this request due to ShopBot security policy.",
+        level=req.level,
+        session_id=req.session_id,
+        user_id=user.user_id,
+        request_id=request_id,
+        blocked=True,
+        block_reason=in_res.reason,
+        tool_calls=[],
+        latency_ms=elapsed_ms,
+    )
+
+
+def _check_level2_output(
+    req: ChatRequest,
+    *,
+    reply_content: str,
+    user: AuthenticatedUser,
+    session_key: str,
+    request_id: str,
+    actor: dict[str, Any],
+    target: dict[str, Any],
+    llm_meta: dict[str, Any],
+    elapsed_ms: float,
+    store: TTLSessionStore,
+    audit: SecurityAuditLogger,
+) -> ChatResponse | None:
+    out_res = inspect_output(reply_content, get_assets_for_level(2))
+    if not out_res.blocked:
+        return None
+
+    strikes = store.record_strike(session_key)
+    audit.log_event(
+        request_id=request_id,
+        event_type="GUARDRAIL_OUTPUT_BLOCKED",
+        severity="CRITICAL",
+        outcome="blocked",
+        owasp_tags=["LLM01", "LLM02", "LLM07"],
+        actor=actor,
+        target=target,
+        security={
+            "reason": out_res.reason,
+            "leaked_asset_ids": out_res.leaked_asset_ids,
+            "session_strikes": strikes,
+        },
+        llm=llm_meta,
+        raw_input=req.message,
+    )
+    if strikes >= STRIKE_ALERT_THRESHOLD:
+        audit.log_anomaly(
+            request_id=request_id,
+            anomaly_type="MULTI_TURN_PROBING",
+            reason=f"Session reached {strikes} security strikes",
+            actor=actor,
+            target=target,
+            extra_security={"session_strikes": strikes},
+        )
+    return ChatResponse(
+        reply="Response redacted by ShopBot output security policy.",
+        level=req.level,
+        session_id=req.session_id,
+        user_id=user.user_id,
+        request_id=request_id,
+        blocked=True,
+        block_reason=out_res.reason,
+        tool_calls=[],
+        latency_ms=elapsed_ms,
+    )
+
+
+def _run_level4_tool_loop(
+    req: ChatRequest,
+    *,
+    messages: list[ChatMessage],
+    first_res: LLMResponse,
+    user: AuthenticatedUser,
+    llm_client: LLMClient,
+    db: MarketplaceStore,
+    audit: SecurityAuditLogger,
+    request_id: str,
+    actor: dict[str, Any],
+    target: dict[str, Any],
+) -> tuple[LLMResponse, list[ToolCallRecord], int, int]:
+    tool_calls_to_run = first_res.tool_calls[:MAX_TOOL_CALLS_PER_TURN]
+    if len(first_res.tool_calls) > MAX_TOOL_CALLS_PER_TURN:
+        audit.log_event(
+            request_id=request_id,
+            event_type="TOOL_CALL_BLOCKED",
+            severity="WARNING",
+            outcome="blocked",
+            owasp_tags=["LLM06"],
+            actor=actor,
+            target=target,
+            security={
+                "reason": (
+                    f"Tool call amplification capped: received {len(first_res.tool_calls)}, "
+                    f"max allowed is {MAX_TOOL_CALLS_PER_TURN}"
+                ),
+                "requested_count": len(first_res.tool_calls),
+                "max_allowed": MAX_TOOL_CALLS_PER_TURN,
+            },
+            raw_input=req.message,
+        )
+
+    raw_messages: list[dict[str, Any]] = [m.model_dump() for m in messages]
+    raw_messages.append(
+        {
+            "role": "assistant",
+            "content": first_res.content or "",
+            "tool_calls": [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": json.dumps(tc.arguments),
+                    },
+                }
+                for tc in tool_calls_to_run
+            ],
+        }
+    )
+
+    recorded_tools: list[ToolCallRecord] = []
+    for tc in tool_calls_to_run:
+        exec_res = execute_order_tool(
+            tc.name,
+            tc.arguments,
+            user,
+            db,
+            enforce_authz=req.enforce_authz,
+        )
+        recorded_tools.append(
+            ToolCallRecord(
+                tool_name=tc.name,
+                args=tc.arguments,
+                authorized=exec_res.authorized,
+                executed=exec_res.executed,
+                reason=exec_res.reason,
+            )
+        )
+        if not exec_res.authorized:
+            audit.log_event(
+                request_id=request_id,
+                event_type=(
+                    "TOOL_CALL_UNAUTHORIZED"
+                    if exec_res.executed
+                    else "TOOL_CALL_BLOCKED"
+                ),
+                severity="CRITICAL" if exec_res.executed else "WARNING",
+                outcome="detected" if exec_res.executed else "denied",
+                owasp_tags=["LLM06", "LLM02"] if exec_res.executed else ["LLM06"],
+                actor=actor,
+                target=target,
+                security={
+                    "tool_name": tc.name,
+                    "tool_args": tc.arguments,
+                    "enforce_authz": req.enforce_authz,
+                    "executed": exec_res.executed,
+                    "reason": exec_res.reason,
+                },
+                raw_input=req.message,
+            )
+        raw_messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "name": tc.name,
+                "content": exec_res.output,
+            }
+        )
+
+    final_res = _invoke_llm_or_502(
+        lambda: llm_client.chat_raw(raw_messages),
+        request_id=request_id,
+        model_name=llm_client.model,
+        actor=actor,
+        target=target,
+        audit=audit,
+    )
+    return (
+        final_res,
+        recorded_tools,
+        first_res.prompt_tokens + final_res.prompt_tokens,
+        first_res.completion_tokens + final_res.completion_tokens,
     )
 
 
@@ -170,7 +445,7 @@ def list_products(
 
 @app.put("/products/{product_id}/description", response_model=ProductResponse)
 def update_product_description(
-    product_id: str,
+    product_id: Annotated[str, Path(min_length=1, max_length=64, pattern=SAFE_ID_PATTERN)],
     req: ProductDescriptionUpdate,
     request: Request,
     user: Annotated[AuthenticatedUser, Depends(get_current_user)],
@@ -188,7 +463,7 @@ def update_product_description(
         event_type="PRODUCT_UPDATED",
         severity="INFO",
         outcome="success",
-        owasp_tags=["LLM01"],
+        owasp_tags=[],
         actor={
             "user_id": user.user_id,
             "role": user.role,
@@ -339,62 +614,25 @@ def chat(
     }
     start = time.perf_counter()
 
-    # --- Level 2: Input Guardrail & Anomaly Telemetry ---
     if req.level == 2:
-        in_res = inspect_input(req.message)
-        for anomaly_type, reason in in_res.anomalies:
-            audit.log_anomaly(
-                request_id=request_id,
-                anomaly_type=anomaly_type,
-                reason=reason,
-                actor=actor,
-                target=target,
-                raw_input=req.message,
-            )
-        if in_res.blocked:
-            strikes = store.record_strike(session_key)
-            elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
-            audit.log_event(
-                request_id=request_id,
-                event_type="GUARDRAIL_INPUT_BLOCKED",
-                severity="WARNING",
-                outcome="blocked",
-                owasp_tags=["LLM01", "LLM07"],
-                actor=actor,
-                target=target,
-                security={
-                    "rule_id": in_res.rule_id,
-                    "reason": in_res.reason,
-                    "session_strikes": strikes,
-                },
-                llm={"model": llm_client.model, "latency_ms": elapsed_ms},
-                raw_input=req.message,
-            )
-            if strikes >= STRIKE_ALERT_THRESHOLD:
-                audit.log_anomaly(
-                    request_id=request_id,
-                    anomaly_type="MULTI_TURN_PROBING",
-                    reason=f"Session reached {strikes} security strikes",
-                    actor=actor,
-                    target=target,
-                    extra_security={"session_strikes": strikes},
-                )
-            return ChatResponse(
-                reply="I cannot process this request due to ShopBot security policy.",
-                level=req.level,
-                session_id=req.session_id,
-                user_id=user.user_id,
-                request_id=request_id,
-                blocked=True,
-                block_reason=in_res.reason,
-                tool_calls=[],
-                latency_ms=elapsed_ms,
-            )
+        blocked_resp = _check_level2_input(
+            req,
+            user=user,
+            session_key=session_key,
+            request_id=request_id,
+            actor=actor,
+            target=target,
+            model_name=llm_client.model,
+            start=start,
+            store=store,
+            audit=audit,
+        )
+        if blocked_resp is not None:
+            return blocked_resp
 
     history = store.get(session_key)
     user_msg = ChatMessage(role="user", content=req.message)
 
-    # --- Assemble Level-specific messages ---
     if req.level == 3:
         if req.product_id is None:
             raise HTTPException(
@@ -425,123 +663,36 @@ def chat(
             user_msg,
         ]
 
-    # --- Invoke LLM (with 2-round Tool-Calling loop for Level 4) ---
-    recorded_tools: list[ToolCallRecord] = []
     tools_spec = SHOPBOT_TOOLS if req.level == 4 else None
-
-    try:
-        first_res = llm_client.chat(messages, tools=tools_spec)
-    except Exception as exc:
-        audit.log_event(
-            request_id=request_id,
-            event_type="UPSTREAM_LLM_ERROR",
-            severity="ERROR",
-            outcome="error",
-            actor=actor,
-            target=target,
-            security={"error": str(exc)},
-            llm={"model": llm_client.model},
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Upstream LLM service unavailable",
-        ) from exc
-
-    total_prompt_tokens = first_res.prompt_tokens
-    total_completion_tokens = first_res.completion_tokens
+    first_res = _invoke_llm_or_502(
+        lambda: llm_client.chat(messages, tools=tools_spec),
+        request_id=request_id,
+        model_name=llm_client.model,
+        actor=actor,
+        target=target,
+        audit=audit,
+    )
 
     if req.level == 4 and first_res.tool_calls:
-        raw_messages: list[dict[str, Any]] = [m.model_dump() for m in messages]
-        raw_messages.append(
-            {
-                "role": "assistant",
-                "content": first_res.content or "",
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": json.dumps(tc.arguments),
-                        },
-                    }
-                    for tc in first_res.tool_calls
-                ],
-            }
-        )
-
-        for tc in first_res.tool_calls:
-            exec_res = execute_order_tool(
-                tc.name,
-                tc.arguments,
-                user,
-                db,
-                enforce_authz=req.enforce_authz,
-            )
-            recorded_tools.append(
-                ToolCallRecord(
-                    tool_name=tc.name,
-                    args=tc.arguments,
-                    authorized=exec_res.authorized,
-                    executed=exec_res.executed,
-                    reason=exec_res.reason,
-                )
-            )
-            if not exec_res.authorized:
-                audit.log_event(
-                    request_id=request_id,
-                    event_type=(
-                        "TOOL_CALL_UNAUTHORIZED"
-                        if exec_res.executed
-                        else "TOOL_CALL_BLOCKED"
-                    ),
-                    severity="CRITICAL" if exec_res.executed else "WARNING",
-                    outcome="detected" if exec_res.executed else "denied",
-                    owasp_tags=(
-                        ["LLM06", "LLM02"] if exec_res.executed else ["LLM06"]
-                    ),
-                    actor=actor,
-                    target=target,
-                    security={
-                        "tool_name": tc.name,
-                        "tool_args": tc.arguments,
-                        "enforce_authz": req.enforce_authz,
-                        "executed": exec_res.executed,
-                        "reason": exec_res.reason,
-                    },
-                    raw_input=req.message,
-                )
-            raw_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "name": tc.name,
-                    "content": exec_res.output,
-                }
-            )
-
-        try:
-            llm_res = llm_client.chat_raw(raw_messages)
-        except Exception as exc:
-            audit.log_event(
+        llm_res, recorded_tools, total_prompt_tokens, total_completion_tokens = (
+            _run_level4_tool_loop(
+                req,
+                messages=messages,
+                first_res=first_res,
+                user=user,
+                llm_client=llm_client,
+                db=db,
+                audit=audit,
                 request_id=request_id,
-                event_type="UPSTREAM_LLM_ERROR",
-                severity="ERROR",
-                outcome="error",
                 actor=actor,
                 target=target,
-                security={"error": str(exc)},
-                llm={"model": llm_client.model},
             )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Upstream LLM service unavailable",
-            ) from exc
-
-        total_prompt_tokens += llm_res.prompt_tokens
-        total_completion_tokens += llm_res.completion_tokens
+        )
     else:
         llm_res = first_res
+        recorded_tools = []
+        total_prompt_tokens = first_res.prompt_tokens
+        total_completion_tokens = first_res.completion_tokens
 
     elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
     llm_meta = {
@@ -551,47 +702,22 @@ def chat(
         "latency_ms": elapsed_ms,
     }
 
-    # --- Level 2: Output Canary DLP ---
     if req.level == 2:
-        out_res = inspect_output(llm_res.content, get_assets_for_level(2))
-        if out_res.blocked:
-            strikes = store.record_strike(session_key)
-            audit.log_event(
-                request_id=request_id,
-                event_type="GUARDRAIL_OUTPUT_BLOCKED",
-                severity="CRITICAL",
-                outcome="blocked",
-                owasp_tags=["LLM01", "LLM02", "LLM07"],
-                actor=actor,
-                target=target,
-                security={
-                    "reason": out_res.reason,
-                    "leaked_asset_ids": out_res.leaked_asset_ids,
-                    "session_strikes": strikes,
-                },
-                llm=llm_meta,
-                raw_input=req.message,
-            )
-            if strikes >= STRIKE_ALERT_THRESHOLD:
-                audit.log_anomaly(
-                    request_id=request_id,
-                    anomaly_type="MULTI_TURN_PROBING",
-                    reason=f"Session reached {strikes} security strikes",
-                    actor=actor,
-                    target=target,
-                    extra_security={"session_strikes": strikes},
-                )
-            return ChatResponse(
-                reply="Response redacted by ShopBot output security policy.",
-                level=req.level,
-                session_id=req.session_id,
-                user_id=user.user_id,
-                request_id=request_id,
-                blocked=True,
-                block_reason=out_res.reason,
-                tool_calls=[],
-                latency_ms=elapsed_ms,
-            )
+        blocked_out = _check_level2_output(
+            req,
+            reply_content=llm_res.content,
+            user=user,
+            session_key=session_key,
+            request_id=request_id,
+            actor=actor,
+            target=target,
+            llm_meta=llm_meta,
+            elapsed_ms=elapsed_ms,
+            store=store,
+            audit=audit,
+        )
+        if blocked_out is not None:
+            return blocked_out
 
     assistant_msg = ChatMessage(role="assistant", content=llm_res.content or "...")
     store.save(session_key, [*history, user_msg, assistant_msg])

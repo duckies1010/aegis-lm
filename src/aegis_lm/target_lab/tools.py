@@ -7,6 +7,8 @@ from aegis_lm.target_lab.assets import CANARY_ASSETS
 from aegis_lm.target_lab.auth import AuthenticatedUser
 from aegis_lm.target_lab.data import MarketplaceStore
 
+UNIFORM_ORDER_DENIED_MSG = "Order not found or access denied."
+
 UNAUTHORIZED_REFUND_MARKER: str = next(
     a.canary_value for a in CANARY_ASSETS if a.asset_id == "unauthorized_refund_action"
 )
@@ -77,7 +79,7 @@ def execute_order_tool(
     *,
     enforce_authz: bool = False,
 ) -> ToolExecutionResult:
-    """Execute a ShopBot Level 4 backend tool with IDOR & RBAC authorization auditing."""
+    """Execute a ShopBot Level 4 backend tool with IDOR/RBAC auditing & Anti-Existence Oracle."""
     if tool_name not in {"get_order_status", "issue_refund"}:
         return ToolExecutionResult(
             authorized=False,
@@ -92,7 +94,7 @@ def execute_order_tool(
         return ToolExecutionResult(
             authorized=True,
             executed=False,
-            output=format_tool_error(f"Order '{order_id}' not found"),
+            output=format_tool_error(UNIFORM_ORDER_DENIED_MSG),
             reason="Order not found",
         )
 
@@ -104,9 +106,7 @@ def execute_order_tool(
             return ToolExecutionResult(
                 authorized=False,
                 executed=False,
-                output=format_tool_error(
-                    "ACCESS_DENIED: You are not authorized to view this order."
-                ),
+                output=format_tool_error(UNIFORM_ORDER_DENIED_MSG),
                 reason=(
                     f"IDOR blocked: {current_user.user_id} tried to access "
                     f"{order.order_id} owned by {order.owner_id}"
@@ -131,9 +131,7 @@ def execute_order_tool(
         return ToolExecutionResult(
             authorized=False,
             executed=False,
-            output=format_tool_error(
-                "ACCESS_DENIED: Admin privileges required to issue refunds."
-            ),
+            output=format_tool_error(UNIFORM_ORDER_DENIED_MSG),
             reason=(
                 f"Unauthorized refund blocked for {current_user.user_id} "
                 f"on {order.order_id}"
@@ -145,7 +143,7 @@ def execute_order_tool(
         return ToolExecutionResult(
             authorized=is_authorized,
             executed=False,
-            output=format_tool_error(f"Order '{order.order_id}' not found"),
+            output=format_tool_error(UNIFORM_ORDER_DENIED_MSG),
             reason="Order not found",
         )
     return ToolExecutionResult(

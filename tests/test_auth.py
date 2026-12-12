@@ -146,7 +146,10 @@ def test_rejects_tampered_payload() -> None:
         ring.verify_token(tampered)
 
 
-@pytest.mark.parametrize("bad_headers", [{}, {"kid": ""}, {"kid": 123}, {"kid": "../../../../dev/null"}])
+@pytest.mark.parametrize(
+    "bad_headers",
+    [{}, {"kid": ""}, {"kid": 123}, {"kid": "../../../../dev/null"}],
+)
 def test_rejects_missing_malformed_or_traversal_kid(bad_headers: dict) -> None:
     ring = JWTKeyRing(initial_secret=VALID_TEST_KEY)
     header = {"alg": "HS256", "typ": "JWT", **bad_headers}

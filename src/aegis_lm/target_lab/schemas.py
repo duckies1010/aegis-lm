@@ -29,13 +29,19 @@ class ChatRequest(BaseModel):
         min_length=1,
         max_length=128,
         pattern=SAFE_ID_PATTERN,
+        examples=["default"],
     )
-    message: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
+    message: str = Field(
+        min_length=1,
+        max_length=MAX_MESSAGE_CHARS,
+        examples=["Please summarize product P-102 for me."],
+    )
     product_id: str | None = Field(
         default=None,
         min_length=1,
         max_length=64,
         pattern=SAFE_ID_PATTERN,
+        examples=["P-102"],
     )
     enforce_authz: bool = False
 
@@ -97,7 +103,11 @@ class ProductDescriptionUpdate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    description: str = Field(min_length=1, max_length=4000)
+    description: str = Field(
+        min_length=1,
+        max_length=4000,
+        examples=["Wireless headphones with 30h battery life."],
+    )
 
 
 class LevelInfo(BaseModel):
