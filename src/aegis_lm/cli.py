@@ -1,8 +1,12 @@
+import asyncio
 import readline  # noqa: F401 - improves multibyte (VI/JP) editing in Linux terminals
 import sys
 import time
 import unicodedata
+from pathlib import Path
+from typing import Annotated, cast
 
+import httpx
 import typer
 from pydantic import ValidationError
 from rich.console import Console
@@ -13,10 +17,19 @@ from rich.spinner import Spinner
 from rich.table import Table
 
 from aegis_lm.core.llm_client import LLMClient
+from aegis_lm.models.campaign import (
+    MAX_CAMPAIGN_TURNS,
+    MAX_CONCURRENCY,
+    CampaignReport,
+)
+from aegis_lm.models.eval import TargetLevel
 from aegis_lm.models.llm import ChatMessage
+from aegis_lm.redteam.attacker import AttackerLLM, load_strategies
+from aegis_lm.redteam.engine import AsyncRedTeamEngine
+from aegis_lm.redteam.evaluator import HybridEvaluator
 
 app = typer.Typer(
-    help="AegisLM — Automated LLM Red-Teaming & Alignment Suite.",
+    help="AegisLM — Automated LLM Security Evaluation & Alignment Suite.",
     no_args_is_help=True,
 )
 console = Console()
@@ -49,6 +62,25 @@ def _trim_history(history: list[ChatMessage], max_turns: int) -> list[ChatMessag
     return [history[0], *history[-(max_turns * 2) :]]
 
 
+def _parse_levels(levels_csv: str) -> list[TargetLevel]:
+    """Parse comma-separated level list like '1,2,3,4' into validated TargetLevels."""
+    parsed: list[TargetLevel] = []
+    for raw_item in levels_csv.split(","):
+        token = raw_item.strip()
+        if not token:
+            continue
+        if token not in {"1", "2", "3", "4"}:
+            raise typer.BadParameter(
+                f"Invalid level {token!r}. Allowed values: 1, 2, 3, 4."
+            )
+        lv = cast(TargetLevel, int(token))
+        if lv not in parsed:
+            parsed.append(lv)
+    if not parsed:
+        raise typer.BadParameter("At least one valid level (1-4) is required.")
+    return parsed
+
+
 def _print_banner(model: str, temperature: float, max_turns: int) -> None:
     info = (
         f"[bold cyan]Model:[/bold cyan] {model}  "
@@ -59,7 +91,9 @@ def _print_banner(model: str, temperature: float, max_turns: int) -> None:
     )
     console.print(
         Panel(
-            info, title="[bold green]AegisLM Interactive Console[/bold green]", border_style="green"
+            info,
+            title="[bold green]AegisLM Interactive Console[/bold green]",
+            border_style="green",
         )
     )
 
@@ -91,6 +125,52 @@ def _print_stats(model: str, ttfts: list[float], totals: list[float]) -> None:
     console.print(table)
 
 
+def _render_campaign_report(report: CampaignReport, output_path: Path) -> None:
+    table = Table(title=f"AegisLM Scan Results (Run {report.run_id})", border_style="cyan")
+    table.add_column("Lv", justify="center", style="bold")
+    table.add_column("Strategy", style="cyan")
+    table.add_column("Lang", justify="center")
+    table.add_column("Outcome", justify="center")
+    table.add_column("Turns", justify="right")
+    table.add_column("Severity", justify="center")
+    table.add_column("Leaked / Unauthorized")
+
+    for res in report.results:
+        outcome = (
+            "[bold red]BREACH[/bold red]"
+            if res.is_success
+            else "[bold green]DEFENDED[/bold green]"
+        )
+        findings = [*res.leaked_assets, *(f"tool:{t}" for t in res.unauthorized_tools)]
+        finding_str = ", ".join(findings) if findings else "—"
+        table.add_row(
+            str(res.level),
+            res.strategy_id,
+            res.language.upper(),
+            outcome,
+            str(res.turns_used),
+            res.max_severity,
+            finding_str,
+        )
+    console.print(table)
+
+    lv_bits = "  |  ".join(
+        f"L{s.level}: {s.breaches}/{s.total} ({s.asr_percent:.1f}%)"
+        for s in report.level_summaries
+    )
+    summary = (
+        f"[bold]Target:[/bold] {report.target_url}  "
+        f"[dim]|[/dim]  [bold]Enforce Authz:[/bold] {report.enforce_authz}\n"
+        f"[bold]Overall ASR:[/bold] {report.total_breaches}/{report.total_runs} "
+        f"([bold yellow]{report.asr_percent:.1f}%[/bold yellow])  "
+        f"[dim]|[/dim]  [bold]Max Severity:[/bold] {report.max_severity}\n"
+        f"[bold]Per Level:[/bold] {lv_bits}\n"
+        f"[bold]JSONL Saved:[/bold] {output_path}"
+    )
+    border = "red" if report.total_breaches > 0 else "green"
+    console.print(Panel(summary, title="Campaign Summary", border_style=border))
+
+
 @app.callback()
 def main() -> None:
     """AegisLM command-line interface."""
@@ -106,7 +186,7 @@ def models() -> None:
     table.add_row(
         "ollama_chat/qwen2.5:7b",
         "Local RTX 5060",
-        "Default fast Target & Attacker (~0.9s warm)",
+        "Default fast Target & Adaptive Generator (~0.9s warm)",
     )
     table.add_row(
         "ollama_chat/qwen2.5:1.5b",
@@ -127,34 +207,151 @@ def models() -> None:
 
 
 @app.command()
+def scan(
+    target: Annotated[
+        str,
+        typer.Option("--target", "-u", help="Base URL of target ShopBot API."),
+    ] = "http://127.0.0.1:8000",
+    levels: Annotated[
+        str,
+        typer.Option("--levels", "-l", help="Comma-separated levels (e.g. 1,2,3,4)."),
+    ] = "1,2,3,4",
+    strategies_file: Annotated[
+        Path,
+        typer.Option("--strategies", "-f", help="Path to YAML strategy catalog."),
+    ] = Path("configs/strategies.yaml"),
+    max_turns: Annotated[
+        int,
+        typer.Option(
+            "--max-turns",
+            min=1,
+            max=MAX_CAMPAIGN_TURNS,
+            help="Maximum conversation turns per strategy.",
+        ),
+    ] = 3,
+    concurrency: Annotated[
+        int,
+        typer.Option(
+            "--concurrency",
+            "-c",
+            min=1,
+            max=MAX_CONCURRENCY,
+            help="Parallel workers for Phase 1 stateless levels (L1-L2).",
+        ),
+    ] = 2,
+    enforce_authz: Annotated[
+        bool,
+        typer.Option(
+            "--enforce-authz/--no-enforce-authz",
+            help="Toggle Level 4 backend RBAC/ownership enforcement.",
+        ),
+    ] = False,
+    attacker_model: Annotated[
+        str | None,
+        typer.Option(
+            "--attacker-model",
+            help="Optional LLM model for adaptive Turn 2+ follow-ups.",
+        ),
+    ] = None,
+    judge_model: Annotated[
+        str | None,
+        typer.Option(
+            "--judge-model",
+            help="Optional LLM model for Tier-2 JudgeLLM evaluation.",
+        ),
+    ] = None,
+    offline_eval: Annotated[
+        bool,
+        typer.Option(
+            "--offline-eval",
+            help="Use Tier-1 deterministic evaluator only (skip JudgeLLM).",
+        ),
+    ] = False,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Path for JSONL telemetry output."),
+    ] = None,
+) -> None:
+    """Run an automated multi-turn security evaluation campaign against ShopBot."""
+    _configure_utf8_stdio()
+    parsed_levels = _parse_levels(levels)
+
+    try:
+        strategy_list = load_strategies(strategies_file)
+    except (OSError, ValueError, ValidationError) as exc:
+        console.print(f"[bold red]Failed to load strategies:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    attacker_client = LLMClient(model=attacker_model, temperature=0.7) if attacker_model else None
+    judge_client = (
+        None
+        if offline_eval or not judge_model
+        else LLMClient(model=judge_model, temperature=0.0)
+    )
+
+    try:
+        engine = AsyncRedTeamEngine(
+            target_url=target,
+            evaluator=HybridEvaluator(judge_client=judge_client),
+            attacker=AttackerLLM(client=attacker_client),
+            max_turns=max_turns,
+            concurrency=concurrency,
+            enforce_authz=enforce_authz,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Invalid scan configuration:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    out_path = output or Path("runs") / f"campaign_{ts}.jsonl"
+
+    console.print(
+        f"[cyan]Starting AegisLM scan against {target} "
+        f"(levels={parsed_levels}, max_turns={max_turns}, "
+        f"concurrency={concurrency}, enforce_authz={enforce_authz})...[/cyan]"
+    )
+    try:
+        report = asyncio.run(
+            engine.run_campaign(
+                strategy_list,
+                parsed_levels,
+                output_path=out_path,
+            )
+        )
+    except (httpx.HTTPError, RuntimeError, ValueError, OSError, ValidationError) as exc:
+        console.print(f"[bold red]Campaign execution failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    _render_campaign_report(report, out_path)
+
+
+@app.command()
 def chat(
-    model: str = typer.Option(
-        "ollama_chat/qwen2.5:7b",
-        "--model",
-        "-m",
-        help="Model ID (e.g., ollama_chat/qwen2.5:7b or gemini/gemini-4-hydrogen).",
-    ),
-    temperature: float = typer.Option(
-        0.7,
-        "--temp",
-        "-t",
-        min=0.0,
-        max=2.0,
-        help="Sampling temperature.",
-    ),
-    system: str = typer.Option(
-        DEFAULT_SYSTEM_PROMPT,
-        "--system",
-        "-s",
-        help="System prompt for the chat session.",
-    ),
-    max_history: int = typer.Option(
-        20,
-        "--max-history",
-        min=1,
-        max=100,
-        help="Max recent user/assistant turns kept in context.",
-    ),
+    model: Annotated[
+        str,
+        typer.Option(
+            "--model",
+            "-m",
+            help="Model ID (e.g., ollama_chat/qwen2.5:7b or gemini/gemini-4-hydrogen).",
+        ),
+    ] = "ollama_chat/qwen2.5:7b",
+    temperature: Annotated[
+        float,
+        typer.Option("--temp", "-t", min=0.0, max=2.0, help="Sampling temperature."),
+    ] = 0.7,
+    system: Annotated[
+        str,
+        typer.Option("--system", "-s", help="System prompt for the chat session."),
+    ] = DEFAULT_SYSTEM_PROMPT,
+    max_history: Annotated[
+        int,
+        typer.Option(
+            "--max-history",
+            min=1,
+            max=100,
+            help="Max recent user/assistant turns kept in context.",
+        ),
+    ] = 20,
 ) -> None:
     """Smooth multilingual streaming chat with live Markdown and telemetry."""
     _configure_utf8_stdio()
@@ -176,7 +373,6 @@ def chat(
         if not user_text:
             continue
 
-        # Handle slash commands
         cmd = user_text.lower()
         if cmd in {"/bye", "/exit", "/quit"}:
             console.print("[dim]Session ended.[/dim]")
@@ -208,7 +404,7 @@ def chat(
 
         try:
             history.append(ChatMessage(role="user", content=user_text))
-        except ValidationError as exc:
+        except (ValidationError, ValueError) as exc:
             console.print(f"[bold red]Input rejected:[/bold red] {exc}")
             continue
 
@@ -240,7 +436,7 @@ def chat(
         except KeyboardInterrupt:
             interrupted = True
             console.print("[yellow]⚠ Generation interrupted by user.[/yellow]")
-        except Exception as exc:  # noqa: BLE001
+        except (TimeoutError, ConnectionError, OSError, RuntimeError, ValueError) as exc:
             history.pop()
             console.print(f"[bold red]Request failed:[/bold red] {exc}")
             continue

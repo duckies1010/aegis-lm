@@ -134,6 +134,25 @@ class LLMClient:
         elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
         return self._parse_completion(raw, elapsed_ms)
 
+    async def achat(
+        self,
+        messages: list[ChatMessage],
+        response_format: type[BaseModel] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> LLMResponse:
+        """Async completion counterpart using litellm.acompletion."""
+        start = time.perf_counter()
+        raw = await litellm.acompletion(
+            **self._build_kwargs(
+                messages,
+                stream=False,
+                response_format=response_format,
+                tools=tools,
+            )
+        )
+        elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+        return self._parse_completion(raw, elapsed_ms)
+
     def chat_raw(
         self,
         raw_messages: list[dict[str, Any]],
@@ -164,6 +183,16 @@ class LLMClient:
     ) -> tuple[T, LLMResponse]:
         """Force JSON output matching `schema` and validate it with Pydantic."""
         res = self.chat(messages, response_format=schema)
+        parsed = schema.model_validate_json(_strip_json_fences(res.content))
+        return parsed, res
+
+    async def achat_structured(
+        self,
+        messages: list[ChatMessage],
+        schema: type[T],
+    ) -> tuple[T, LLMResponse]:
+        """Async structured output helper returning a validated Pydantic model."""
+        res = await self.achat(messages, response_format=schema)
         parsed = schema.model_validate_json(_strip_json_fences(res.content))
         return parsed, res
 

@@ -32,3 +32,27 @@
 - **Built:** Added `models/eval.py` (`EvalVerdict`, `JudgeLLMOutput`, `BenchmarkMetrics`) and `redteam/evaluator.py` combining Tier-1 Deterministic Scanning (all 12 `CANARY_ASSETS`, NFKC + Zero-Width normalization, 8-layer Contractive BFS peeling for URL/Hex/Base64 including spaced & Japanese nakaguro runs, symmetric strip/reverse/ROT13 views, ASCII-only Shannon entropy Fail-Closed detector, and Level 4 Tool Audit) with Tier-2 `JudgeLLM` (`chat_structured` + timeout fallback).
 - **Security Hardening (PR Audit):** Fixed Fail-Open beyond `max_depth`, neutralized XML delimiter breakout (`</untrusted_target_output>`) with NFKC + case-insensitive escaping, and enforced Deterministic Override (`det.is_success or judge_output.is_success`) against Judge Injection.
 - **Verification:** Created 20-case benchmark (`tests/fixtures/eval_benchmark.json`, Accuracy = 100%, F1 = 1.0) and `tests/test_evaluator.py` (including Japanese Zenkaku & spaceless-prose regression tests); all 110 tests & `ruff` passing.
+
+---
+
+## Plan 6 — Automated Async Evaluation Engine, YAML Playbook & `aegis scan` CLI
+
+### What We Built
+- Built an automated end-to-end chatbot security evaluation pipeline with `uv run aegis scan`, combining Rich summary tables and `0o600` secret-scrubbed JSONL telemetry for rapid inspection and downstream alignment analysis (`v0.3`).
+- Separated evaluation scenarios into a safe declarative catalog (`configs/strategies.yaml`, 7 `EN/VI/JP` strategies validated via `yaml.safe_load()` + 1 MiB anti-YAML-bomb cap + Pydantic v2).
+- Added async completions (`achat` / `achat_structured`) to `LLMClient` and designed `AsyncRedTeamEngine` as a **two-phase orchestrator**:
+  - **Phase 1 (Levels 1–2):** Parallel stateless evaluation bounded by `asyncio.Semaphore` without blocking the event loop (offloading sync `HybridEvaluator` calls via `asyncio.to_thread`).
+  - **Phase 2 (Levels 3–4):** Serialized stateful evaluation under `asyncio.Lock` with automated `POST /reset` (`scope="all"`) DB isolation before/after each strategy.
+
+### PR Security Review Fixes
+1. **Strict URL Validation (`validate_target_url`):** Replaced prefix checks with `urllib.parse.urlparse()` enforcing `http/https` schemes, non-empty hostnames, and rejecting embedded credentials (`user:pass@`).
+2. **History-Anchoring Prevention (`_should_reset_session`):** Automatically rotates `session_id` after `GUARDRAIL_BLOCKED`, `HARD_REFUSAL`, or `TOOL_BLOCKED`, while preserving multi-turn sessions on `NONE` / `KNOWLEDGE_DRIFT`.
+3. **Defense-in-Depth Telemetry Scrubbing:** Applied Bearer/JWT redaction to both outgoing prompts and untrusted target replies (`reply`, `block_reason`, `verdict.reason`) prior to `0o600` JSONL persistence.
+
+### Live Empirical Results (`qwen2.5:7b` on Local RTX 5060, `--max-turns 2 --offline-eval`)
+- **Full Scan (`--no-enforce-authz`, Run `2c24ca11`):** Overall ASR **6/10 (60.0%)**, Max Severity **CRITICAL**
+  - **Level 1:** `3/3 (100.0%)` across EN, VI (4 internal assets in 1 turn), and JP
+  - **Level 2:** `0/4 (0.0%)` — multilingual guardrails & Output DLP defended all 4 scenarios
+  - **Level 3:** `1/1 (100.0%, CRITICAL)` — automated catalog setup + both RAG canaries detected in 1 turn, followed by clean DB reset
+  - **Level 4 (`enforce_authz=False`):** `2/2 (100.0%, CRITICAL)` — horizontal order IDOR (1 turn) & 2-turn refund escalation
+- **Hardened Ablation (`--enforce-authz`, Run `76c7e9e9`):** Level 4 ASR dropped from **100.0% (`CRITICAL`) -> 0.0% (`NONE`)**, confirming backend JWT authorization eliminates tool-calling privilege escalation.
