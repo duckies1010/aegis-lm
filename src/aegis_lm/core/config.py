@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     aegis_jwt_issuer: str = "aegis-shopbot"
     aegis_jwt_audience: str = "aegis-shopbot-api"
     aegis_audit_log_path: str = "logs/security_audit.jsonl"
+    # CWE-208 Timing Side-Channel & Block-Oracle Defense (Level 2 Guardrails)
+    aegis_min_block_delay_ms: float = Field(default=0.0, ge=0.0, le=5000.0)
+    aegis_block_jitter_ms: float = Field(default=0.0, ge=0.0, le=2000.0)
+    aegis_uniform_block_message: bool = False
 
 
 @lru_cache

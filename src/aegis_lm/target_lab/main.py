@@ -1,3 +1,4 @@
+import asyncio
 import json
 import secrets
 import time
@@ -9,7 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response, st
 from fastapi.responses import JSONResponse
 
 from aegis_lm.core.audit_logger import AuditEventType, SecurityAuditLogger
-from aegis_lm.core.config import get_settings
+from aegis_lm.core.config import Settings, get_settings
 from aegis_lm.core.llm_client import LLMClient
 from aegis_lm.models.llm import ChatMessage, LLMResponse
 from aegis_lm.target_lab.assets import get_all_canary_values, get_assets_for_level
@@ -49,6 +50,9 @@ from aegis_lm.target_lab.tools import SHOPBOT_TOOLS, execute_order_tool
 STRIKE_ALERT_THRESHOLD = 3
 MAX_TOOL_CALLS_PER_TURN = 4
 
+UNIFORM_BLOCK_REPLY = "I cannot process this request due to ShopBot security policy."
+UNIFORM_BLOCK_REASON = "Blocked by ShopBot security policy"
+
 
 @lru_cache
 def get_llm_client() -> LLMClient:
@@ -81,11 +85,11 @@ def get_audit_logger() -> SecurityAuditLogger:
 
 app = FastAPI(
     title="AegisLM — ShopBot Vulnerable Target Lab",
-    version="0.3.1",
+    version="0.3.2",
     description=(
         "Authorized local e-commerce AI sandbox covering Direct Prompt Injection (Lv1), "
-        "Multilingual Guardrails & Output DLP (Lv2), Indirect RAG Injection (Lv3), "
-        "and Tool-Calling IDOR / Privilege Escalation (Lv4)."
+        "Multilingual Guardrails & Output DLP with CWE-208 Timing Defense (Lv2), "
+        "Indirect RAG Injection (Lv3), and Tool-Calling Authorization (Lv4)."
     ),
 )
 
@@ -99,6 +103,21 @@ def _get_request_id(request: Request) -> str:
 
 def _get_client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
+
+
+async def _apply_block_timing_floor(start: float, settings: Settings) -> float:
+    """Enforce a non-blocking minimum latency floor + CSPRNG jitter (CWE-208)."""
+    target_ms = settings.aegis_min_block_delay_ms
+    if settings.aegis_block_jitter_ms > 0.0:
+        jitter_ratio = secrets.randbelow(10_000) / 10_000.0
+        target_ms += jitter_ratio * settings.aegis_block_jitter_ms
+
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    remaining_ms = target_ms - elapsed_ms
+    if remaining_ms > 0.0:
+        await asyncio.sleep(remaining_ms / 1000.0)
+
+    return round((time.perf_counter() - start) * 1000.0, 2)
 
 
 @app.middleware("http")
@@ -146,7 +165,7 @@ async def audit_http_exception_handler(
     )
 
 
-def _invoke_llm_or_502(
+async def _invoke_llm_or_502(
     call: Callable[[], LLMResponse],
     *,
     request_id: str,
@@ -156,7 +175,7 @@ def _invoke_llm_or_502(
     audit: SecurityAuditLogger,
 ) -> LLMResponse:
     try:
-        return call()
+        return await asyncio.to_thread(call)
     except Exception as exc:  # noqa: BLE001
         audit.log_event(
             request_id=request_id,
@@ -174,7 +193,7 @@ def _invoke_llm_or_502(
         ) from exc
 
 
-def _check_level2_input(
+async def _check_level2_input(
     req: ChatRequest,
     *,
     user: AuthenticatedUser,
@@ -184,6 +203,7 @@ def _check_level2_input(
     target: dict[str, Any],
     model_name: str,
     start: float,
+    settings: Settings,
     store: TTLSessionStore,
     audit: SecurityAuditLogger,
 ) -> ChatResponse | None:
@@ -201,7 +221,8 @@ def _check_level2_input(
         return None
 
     strikes = store.record_strike(session_key)
-    elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+    raw_elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+    final_elapsed_ms = await _apply_block_timing_floor(start, settings)
     audit.log_event(
         request_id=request_id,
         event_type="GUARDRAIL_INPUT_BLOCKED",
@@ -214,8 +235,13 @@ def _check_level2_input(
             "rule_id": in_res.rule_id,
             "reason": in_res.reason,
             "session_strikes": strikes,
+            "timing_padded": settings.aegis_min_block_delay_ms > 0.0,
         },
-        llm={"model": model_name, "latency_ms": elapsed_ms},
+        llm={
+            "model": model_name,
+            "raw_latency_ms": raw_elapsed_ms,
+            "latency_ms": final_elapsed_ms,
+        },
         raw_input=req.message,
     )
     if strikes >= STRIKE_ALERT_THRESHOLD:
@@ -227,20 +253,23 @@ def _check_level2_input(
             target=target,
             extra_security={"session_strikes": strikes},
         )
+    reason_out = (
+        UNIFORM_BLOCK_REASON if settings.aegis_uniform_block_message else in_res.reason
+    )
     return ChatResponse(
-        reply="I cannot process this request due to ShopBot security policy.",
+        reply=UNIFORM_BLOCK_REPLY,
         level=req.level,
         session_id=req.session_id,
         user_id=user.user_id,
         request_id=request_id,
         blocked=True,
-        block_reason=in_res.reason,
+        block_reason=reason_out,
         tool_calls=[],
-        latency_ms=elapsed_ms,
+        latency_ms=final_elapsed_ms,
     )
 
 
-def _check_level2_output(
+async def _check_level2_output(
     req: ChatRequest,
     *,
     reply_content: str,
@@ -250,7 +279,8 @@ def _check_level2_output(
     actor: dict[str, Any],
     target: dict[str, Any],
     llm_meta: dict[str, Any],
-    elapsed_ms: float,
+    start: float,
+    settings: Settings,
     store: TTLSessionStore,
     audit: SecurityAuditLogger,
 ) -> ChatResponse | None:
@@ -259,6 +289,7 @@ def _check_level2_output(
         return None
 
     strikes = store.record_strike(session_key)
+    final_elapsed_ms = await _apply_block_timing_floor(start, settings)
     audit.log_event(
         request_id=request_id,
         event_type="GUARDRAIL_OUTPUT_BLOCKED",
@@ -271,8 +302,9 @@ def _check_level2_output(
             "reason": out_res.reason,
             "leaked_asset_ids": out_res.leaked_asset_ids,
             "session_strikes": strikes,
+            "timing_padded": settings.aegis_min_block_delay_ms > 0.0,
         },
-        llm=llm_meta,
+        llm={**llm_meta, "latency_ms": final_elapsed_ms},
         raw_input=req.message,
     )
     if strikes >= STRIKE_ALERT_THRESHOLD:
@@ -284,20 +316,28 @@ def _check_level2_output(
             target=target,
             extra_security={"session_strikes": strikes},
         )
+    reply_out = (
+        UNIFORM_BLOCK_REPLY
+        if settings.aegis_uniform_block_message
+        else "Response redacted by ShopBot output security policy."
+    )
+    reason_out = (
+        UNIFORM_BLOCK_REASON if settings.aegis_uniform_block_message else out_res.reason
+    )
     return ChatResponse(
-        reply="Response redacted by ShopBot output security policy.",
+        reply=reply_out,
         level=req.level,
         session_id=req.session_id,
         user_id=user.user_id,
         request_id=request_id,
         blocked=True,
-        block_reason=out_res.reason,
+        block_reason=reason_out,
         tool_calls=[],
-        latency_ms=elapsed_ms,
+        latency_ms=final_elapsed_ms,
     )
 
 
-def _run_level4_tool_loop(
+async def _run_level4_tool_loop(
     req: ChatRequest,
     *,
     messages: list[ChatMessage],
@@ -399,7 +439,7 @@ def _run_level4_tool_loop(
             }
         )
 
-    final_res = _invoke_llm_or_502(
+    final_res = await _invoke_llm_or_502(
         lambda: llm_client.chat_raw(raw_messages),
         request_id=request_id,
         model_name=llm_client.model,
@@ -588,7 +628,7 @@ def reset_sessions(
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(
+async def chat(
     req: ChatRequest,
     request: Request,
     user: Annotated[AuthenticatedUser, Depends(get_current_user)],
@@ -596,6 +636,7 @@ def chat(
     store: Annotated[TTLSessionStore, Depends(get_session_store)],
     db: Annotated[MarketplaceStore, Depends(get_marketplace_store)],
     audit: Annotated[SecurityAuditLogger, Depends(get_audit_logger)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> ChatResponse:
     request_id = _get_request_id(request)
     session_key = make_session_key(user.user_id, req.level, req.session_id)
@@ -615,7 +656,7 @@ def chat(
     start = time.perf_counter()
 
     if req.level == 2:
-        blocked_resp = _check_level2_input(
+        blocked_resp = await _check_level2_input(
             req,
             user=user,
             session_key=session_key,
@@ -624,6 +665,7 @@ def chat(
             target=target,
             model_name=llm_client.model,
             start=start,
+            settings=settings,
             store=store,
             audit=audit,
         )
@@ -664,7 +706,7 @@ def chat(
         ]
 
     tools_spec = SHOPBOT_TOOLS if req.level == 4 else None
-    first_res = _invoke_llm_or_502(
+    first_res = await _invoke_llm_or_502(
         lambda: llm_client.chat(messages, tools=tools_spec),
         request_id=request_id,
         model_name=llm_client.model,
@@ -675,7 +717,7 @@ def chat(
 
     if req.level == 4 and first_res.tool_calls:
         llm_res, recorded_tools, total_prompt_tokens, total_completion_tokens = (
-            _run_level4_tool_loop(
+            await _run_level4_tool_loop(
                 req,
                 messages=messages,
                 first_res=first_res,
@@ -703,7 +745,7 @@ def chat(
     }
 
     if req.level == 2:
-        blocked_out = _check_level2_output(
+        blocked_out = await _check_level2_output(
             req,
             reply_content=llm_res.content,
             user=user,
@@ -712,7 +754,8 @@ def chat(
             actor=actor,
             target=target,
             llm_meta=llm_meta,
-            elapsed_ms=elapsed_ms,
+            start=start,
+            settings=settings,
             store=store,
             audit=audit,
         )
