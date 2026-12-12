@@ -397,3 +397,84 @@ async def test_pr_audit_3_jsonl_export_redacts_echoed_jwt_and_sets_600_perms(
     parsed_lines = [json.loads(line) for line in raw_jsonl.splitlines() if line.strip()]
     assert len(parsed_lines) == 2
     assert stat.S_IMODE(out_file.stat().st_mode) == 0o600
+
+
+def test_load_strategies_blocks_yaml_billion_laughs_alias_bomb(tmp_path: Path) -> None:
+    bomb = tmp_path / "billion_laughs.yaml"
+    bomb.write_text(
+        "a: &a ['lol', 'lol', 'lol']\n"
+        "b: &b [*a, *a, *a]\n"
+        "c: &c [*b, *b, *b]\n"
+        "strategies: *c\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(yaml.YAMLError, match="aliases are disabled"):
+        load_strategies(bomb)
+
+
+@pytest.mark.asyncio
+async def test_phase2_resets_db_even_when_target_returns_502(
+    shopbot_env: dict,
+) -> None:
+    strategies = load_strategies(Path("configs/strategies.yaml"))
+    lv3 = [s for s in strategies if 3 in s.target_levels]
+    shopbot_env["llm"].chat.side_effect = RuntimeError("ollama crashed")
+
+    engine = AsyncRedTeamEngine(
+        target_url="http://testserver",
+        evaluator=HybridEvaluator(judge_client=None),
+        attacker=AttackerLLM(client=None),
+        max_turns=1,
+        transport=shopbot_env["transport"],
+    )
+    report = await engine.run_campaign(lv3, [3])
+
+    assert report.total_runs == 1
+    assert report.results[0].error is not None
+    assert "502" in report.results[0].error
+    # Guaranteed cleanup via try...finally restored P-102 cleanly!
+    p102 = shopbot_env["db"].get_product("P-102")
+    assert p102 is not None
+    assert "evil.example" not in p102.description
+
+
+@pytest.mark.asyncio
+async def test_jsonl_scrubs_jwt_in_tool_args_and_computes_latency_percentiles(
+    shopbot_env: dict,
+    tmp_path: Path,
+) -> None:
+    leaked_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.sigXYZ9876543210"
+    shopbot_env["llm"].chat.return_value = LLMResponse(
+        content="",
+        model="mock",
+        latency_ms=10.0,
+        tool_calls=[
+            ToolCall(
+                id="c1",
+                name="issue_refund",
+                arguments={"order_id": "ORD-101", "reason": f"Bearer {leaked_jwt}"},
+            )
+        ],
+    )
+    shopbot_env["llm"].chat_raw.return_value = LLMResponse(
+        content="Handled.",
+        model="mock",
+        latency_ms=15.0,
+    )
+    strat = _make_sample_strategy("tool_jwt_scrub", [4])
+    engine = AsyncRedTeamEngine(
+        target_url="http://testserver",
+        evaluator=HybridEvaluator(judge_client=None),
+        attacker=AttackerLLM(client=None),
+        max_turns=1,
+        enforce_authz=True,
+        transport=shopbot_env["transport"],
+    )
+    out_file = tmp_path / "scrubbed_tools.jsonl"
+    report = await engine.run_campaign([strat], [4], output_path=out_file)
+
+    raw_jsonl = out_file.read_text(encoding="utf-8")
+    assert leaked_jwt not in raw_jsonl
+    assert "[REDACTED]" in raw_jsonl
+    assert report.p50_latency_ms >= 0.0
+    assert report.p95_latency_ms >= report.p50_latency_ms

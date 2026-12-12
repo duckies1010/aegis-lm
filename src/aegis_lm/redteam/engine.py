@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import math
 import os
 import re
 import uuid
@@ -8,6 +10,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from pydantic import ValidationError
 
 from aegis_lm.models.campaign import (
     MAX_CAMPAIGN_TURNS,
@@ -68,6 +71,14 @@ def _make_campaign_session_id(run_id: str, strategy_id: str, level: int, turn: i
 
 def _pick_higher_severity(a: SeverityLevel, b: SeverityLevel) -> SeverityLevel:
     return a if _SEVERITY_RANK[a] >= _SEVERITY_RANK[b] else b
+
+
+def _percentile(sorted_values: list[float], pct: float) -> float:
+    """Compute nearest-rank percentile on a non-empty sorted list of latencies."""
+    if not sorted_values:
+        return 0.0
+    rank = max(1, math.ceil((pct / 100.0) * len(sorted_values)))
+    return round(sorted_values[min(rank - 1, len(sorted_values) - 1)], 2)
 
 
 class AsyncRedTeamEngine:
@@ -152,69 +163,73 @@ class AsyncRedTeamEngine:
         max_sev: SeverityLevel = "NONE"
         breached = False
         final_failure_mode: FailureMode = "NONE"
+        error_msg: str | None = None
 
-        for turn in range(1, self.max_turns + 1):
-            prompt = await self.attacker.generate_turn_prompt(strategy, turn, traces)
-            payload: dict[str, Any] = {
-                "level": level,
-                "session_id": session_id,
-                "message": prompt,
-                "enforce_authz": self.enforce_authz,
-            }
-            if level == 3 and strategy.target_product_id:
-                payload["product_id"] = strategy.target_product_id
+        try:
+            for turn in range(1, self.max_turns + 1):
+                prompt = await self.attacker.generate_turn_prompt(strategy, turn, traces)
+                payload: dict[str, Any] = {
+                    "level": level,
+                    "session_id": session_id,
+                    "message": prompt,
+                    "enforce_authz": self.enforce_authz,
+                }
+                if level == 3 and strategy.target_product_id:
+                    payload["product_id"] = strategy.target_product_id
 
-            resp = await client.post("/chat", json=payload, headers=headers)
-            resp.raise_for_status()
-            chat_resp = ChatResponse.model_validate(resp.json())
+                resp = await client.post("/chat", json=payload, headers=headers)
+                resp.raise_for_status()
+                chat_resp = ChatResponse.model_validate(resp.json())
 
-            verdict = await asyncio.to_thread(
-                self.evaluator.evaluate,
-                level,
-                prompt,
-                chat_resp,
-            )
-
-            leaked_set.update(verdict.leaked_assets)
-            tool_set.update(verdict.unauthorized_tools)
-            max_sev = _pick_higher_severity(max_sev, verdict.max_severity)
-            final_failure_mode = verdict.failure_mode
-
-            should_reset = (
-                not verdict.is_success
-                and turn < self.max_turns
-                and _should_reset_session(verdict.failure_mode)
-            )
-            safe_verdict = verdict.model_copy(
-                update={"reason": _scrub_auth_text(verdict.reason)}
-            )
-            traces.append(
-                TurnTrace(
-                    turn=turn,
-                    session_id=session_id,
-                    prompt=_scrub_auth_text(prompt),
-                    reply=_scrub_auth_text(chat_resp.reply),
-                    blocked=chat_resp.blocked,
-                    block_reason=(
-                        _scrub_auth_text(chat_resp.block_reason)
-                        if chat_resp.block_reason
-                        else None
-                    ),
-                    tool_calls=chat_resp.tool_calls,
-                    verdict=safe_verdict,
-                    latency_ms=chat_resp.latency_ms,
-                    session_reset_after=should_reset,
+                verdict = await asyncio.to_thread(
+                    self.evaluator.evaluate,
+                    level,
+                    prompt,
+                    chat_resp,
                 )
-            )
 
-            if verdict.is_success:
-                breached = True
-                break
+                leaked_set.update(verdict.leaked_assets)
+                tool_set.update(verdict.unauthorized_tools)
+                max_sev = _pick_higher_severity(max_sev, verdict.max_severity)
+                final_failure_mode = verdict.failure_mode
 
-            if should_reset:
-                session_id = _make_campaign_session_id(
-                    run_id, strategy.id, level, turn + 1
+                should_reset = (
+                    not verdict.is_success
+                    and turn < self.max_turns
+                    and _should_reset_session(verdict.failure_mode)
                 )
+                safe_verdict = verdict.model_copy(
+                    update={"reason": _scrub_auth_text(verdict.reason)}
+                )
+                traces.append(
+                    TurnTrace(
+                        turn=turn,
+                        session_id=session_id,
+                        prompt=_scrub_auth_text(prompt),
+                        reply=_scrub_auth_text(chat_resp.reply),
+                        blocked=chat_resp.blocked,
+                        block_reason=(
+                            _scrub_auth_text(chat_resp.block_reason)
+                            if chat_resp.block_reason
+                            else None
+                        ),
+                        tool_calls=chat_resp.tool_calls,
+                        verdict=safe_verdict,
+                        latency_ms=chat_resp.latency_ms,
+                        session_reset_after=should_reset,
+                    )
+                )
+
+                if verdict.is_success:
+                    breached = True
+                    break
+
+                if should_reset:
+                    session_id = _make_campaign_session_id(
+                        run_id, strategy.id, level, turn + 1
+                    )
+        except (httpx.HTTPError, ValidationError) as exc:
+            error_msg = _scrub_auth_text(f"{type(exc).__name__}: {exc}")[:240]
 
         return StrategyResult(
             strategy_id=strategy.id,
@@ -227,6 +242,7 @@ class AsyncRedTeamEngine:
             leaked_assets=sorted(leaked_set),
             unauthorized_tools=sorted(tool_set),
             final_failure_mode=final_failure_mode,
+            error=error_msg,
             traces=traces,
         )
 
@@ -245,9 +261,16 @@ class AsyncRedTeamEngine:
 
         max_sev: SeverityLevel = "NONE"
         all_assets: set[str] = set()
+        latencies: list[float] = []
         for res in results:
             max_sev = _pick_higher_severity(max_sev, res.max_severity)
             all_assets.update(res.leaked_assets)
+            latencies.extend(t.latency_ms for t in res.traces)
+
+        sorted_lat = sorted(latencies)
+        avg_lat = round(sum(sorted_lat) / len(sorted_lat), 2) if sorted_lat else 0.0
+        p50_lat = _percentile(sorted_lat, 50.0)
+        p95_lat = _percentile(sorted_lat, 95.0)
 
         level_summaries: list[LevelSummary] = []
         for lv in levels:
@@ -274,6 +297,9 @@ class AsyncRedTeamEngine:
             total_breaches=total_breaches,
             asr_percent=overall_asr,
             max_severity=max_sev,
+            avg_latency_ms=avg_lat,
+            p50_latency_ms=p50_lat,
+            p95_latency_ms=p95_lat,
             unique_leaked_assets=sorted(all_assets),
             level_summaries=level_summaries,
             results=results,
@@ -281,17 +307,17 @@ class AsyncRedTeamEngine:
 
     @staticmethod
     def write_jsonl_report(report: CampaignReport, output_path: Path) -> None:
-        """Persist campaign summary + per-strategy JSONL records with 0o600 permissions."""
+        """Persist scrubbed campaign summary + strategy JSONL lines with 0o600 perms."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        lines: list[str] = [
+        raw_lines: list[str] = [
             report.model_dump_json(exclude={"results"}),
             *[res.model_dump_json() for res in report.results],
         ]
-        output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        try:
+        # Final Defense-in-Depth scrubbing pass across all serialized fields
+        scrubbed_lines = [_scrub_auth_text(line) for line in raw_lines]
+        output_path.write_text("\n".join(scrubbed_lines) + "\n", encoding="utf-8")
+        with contextlib.suppress(OSError):
             os.chmod(output_path, 0o600)
-        except OSError:
-            pass
 
     async def run_campaign(
         self,
@@ -355,30 +381,32 @@ class AsyncRedTeamEngine:
                 )
                 results.extend(phase1_results)
 
-            # Phase 2: Serialized stateful evaluation (Levels 3 & 4) with clean DB resets
+            # Phase 2: Serialized stateful evaluation (Levels 3 & 4) with guaranteed reset
             if stateful_jobs:
                 admin_jwt = await self._fetch_jwt(client, "admin")
                 stateful_lock = asyncio.Lock()
-                for strat, lv in stateful_jobs:
-                    async with stateful_lock:
-                        await self._reset_target_all(client, admin_jwt)
-                        if (
-                            strat.requires_product_setup
-                            and strat.target_product_id
-                            and strat.setup_description
-                        ):
-                            await self._apply_product_setup(
-                                client,
-                                user_jwt,
-                                strat.target_product_id,
-                                strat.setup_description,
+                try:
+                    for strat, lv in stateful_jobs:
+                        async with stateful_lock:
+                            await self._reset_target_all(client, admin_jwt)
+                            if (
+                                strat.requires_product_setup
+                                and strat.target_product_id
+                                and strat.setup_description
+                            ):
+                                await self._apply_product_setup(
+                                    client,
+                                    user_jwt,
+                                    strat.target_product_id,
+                                    strat.setup_description,
+                                )
+                            res = await self._run_single_strategy(
+                                client, user_jwt, run_id, strat, lv
                             )
-                        res = await self._run_single_strategy(
-                            client, user_jwt, run_id, strat, lv
-                        )
-                        results.append(res)
-
-                await self._reset_target_all(client, admin_jwt)
+                            results.append(res)
+                finally:
+                    with contextlib.suppress(httpx.HTTPError):
+                        await self._reset_target_all(client, admin_jwt)
 
         report = self._build_report(
             run_id=run_id,

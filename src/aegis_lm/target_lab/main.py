@@ -304,7 +304,11 @@ async def _check_level2_output(
             "session_strikes": strikes,
             "timing_padded": settings.aegis_min_block_delay_ms > 0.0,
         },
-        llm={**llm_meta, "latency_ms": final_elapsed_ms},
+        llm={
+            **llm_meta,
+            "raw_latency_ms": llm_meta.get("latency_ms", 0.0),
+            "latency_ms": final_elapsed_ms,
+        },
         raw_input=req.message,
     )
     if strikes >= STRIKE_ALERT_THRESHOLD:

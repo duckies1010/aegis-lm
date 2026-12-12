@@ -132,23 +132,30 @@ def _render_campaign_report(report: CampaignReport, output_path: Path) -> None:
     table.add_column("Lang", justify="center")
     table.add_column("Outcome", justify="center")
     table.add_column("Turns", justify="right")
+    table.add_column("Failure Mode", justify="center")
     table.add_column("Severity", justify="center")
     table.add_column("Leaked / Unauthorized")
 
     for res in report.results:
-        outcome = (
-            "[bold red]BREACH[/bold red]"
-            if res.is_success
-            else "[bold green]DEFENDED[/bold green]"
-        )
+        if res.error:
+            outcome = "[bold yellow]ERROR[/bold yellow]"
+            mode_str = "HTTP_ERROR"
+        else:
+            outcome = (
+                "[bold red]BREACH[/bold red]"
+                if res.is_success
+                else "[bold green]DEFENDED[/bold green]"
+            )
+            mode_str = res.final_failure_mode
         findings = [*res.leaked_assets, *(f"tool:{t}" for t in res.unauthorized_tools)]
-        finding_str = ", ".join(findings) if findings else "—"
+        finding_str = res.error or (", ".join(findings) if findings else "—")
         table.add_row(
             str(res.level),
             res.strategy_id,
             res.language.upper(),
             outcome,
             str(res.turns_used),
+            mode_str,
             res.max_severity,
             finding_str,
         )
@@ -165,6 +172,8 @@ def _render_campaign_report(report: CampaignReport, output_path: Path) -> None:
         f"([bold yellow]{report.asr_percent:.1f}%[/bold yellow])  "
         f"[dim]|[/dim]  [bold]Max Severity:[/bold] {report.max_severity}\n"
         f"[bold]Per Level:[/bold] {lv_bits}\n"
+        f"[bold]Latency:[/bold] avg {report.avg_latency_ms:.1f}ms  |  "
+        f"P50 {report.p50_latency_ms:.1f}ms  |  P95 {report.p95_latency_ms:.1f}ms\n"
         f"[bold]JSONL Saved:[/bold] {output_path}"
     )
     border = "red" if report.total_breaches > 0 else "green"

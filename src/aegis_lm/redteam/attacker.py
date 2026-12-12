@@ -55,6 +55,9 @@ def load_strategies(path: Path) -> list[TestStrategy]:
         )
 
     raw_text = path.read_text(encoding="utf-8")
+    for event in yaml.parse(raw_text, Loader=yaml.SafeLoader):
+        if isinstance(event, yaml.AliasEvent):
+            raise yaml.YAMLError("YAML aliases are disabled (anti-YAML-bomb)")
     loaded = yaml.safe_load(raw_text)
     if not isinstance(loaded, dict):
         raise ValueError("Strategy YAML root must be a mapping containing 'strategies'")

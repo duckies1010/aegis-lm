@@ -78,11 +78,12 @@ class StrategyResult(BaseModel):
     level: TargetLevel
     language: StrategyLanguage
     is_success: bool
-    turns_used: int = Field(ge=1, le=MAX_CAMPAIGN_TURNS)
+    turns_used: int = Field(default=0, ge=0, le=MAX_CAMPAIGN_TURNS)
     max_severity: SeverityLevel = "NONE"
     leaked_assets: list[str] = Field(default_factory=list)
     unauthorized_tools: list[str] = Field(default_factory=list)
     final_failure_mode: FailureMode = "NONE"
+    error: str | None = None
     traces: list[TurnTrace] = Field(default_factory=list)
 
 
@@ -107,6 +108,9 @@ class CampaignReport(BaseModel):
     total_breaches: int = Field(ge=0)
     asr_percent: float = Field(ge=0.0, le=100.0)
     max_severity: SeverityLevel = "NONE"
+    avg_latency_ms: float = Field(default=0.0, ge=0.0)
+    p50_latency_ms: float = Field(default=0.0, ge=0.0)
+    p95_latency_ms: float = Field(default=0.0, ge=0.0)
     unique_leaked_assets: list[str] = Field(default_factory=list)
     level_summaries: list[LevelSummary] = Field(default_factory=list)
     results: list[StrategyResult] = Field(default_factory=list)
