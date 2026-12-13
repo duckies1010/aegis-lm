@@ -1,4 +1,5 @@
 import json
+import re
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -317,9 +318,14 @@ def test_engine_rejects_out_of_bounds_parameters() -> None:
 def test_cli_scan_help_and_level_parser() -> None:
     assert _parse_levels("1, 2, 2, 4") == [1, 2, 4]
     runner = CliRunner()
-    res = runner.invoke(cli_app, ["scan", "--help"])
+    res = runner.invoke(
+        cli_app,
+        ["scan", "--help"],
+        env={"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "120"},
+    )
     assert res.exit_code == 0
-    assert "--enforce-authz" in res.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "--enforce-authz" in plain
 
 
 # =============================================================================
