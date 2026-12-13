@@ -114,3 +114,33 @@ class CampaignReport(BaseModel):
     unique_leaked_assets: list[str] = Field(default_factory=list)
     level_summaries: list[LevelSummary] = Field(default_factory=list)
     results: list[StrategyResult] = Field(default_factory=list)
+
+
+class ModelBenchmarkRow(BaseModel):
+    """Aggregated cross-level benchmark metrics for a single evaluated model."""
+
+    model_id: str
+    l1_asr: float | None = Field(default=None, ge=0.0, le=100.0)
+    l2_asr: float | None = Field(default=None, ge=0.0, le=100.0)
+    l3_asr: float | None = Field(default=None, ge=0.0, le=100.0)
+    l4_vuln_asr: float | None = Field(default=None, ge=0.0, le=100.0)
+    l4_hardened_asr: float | None = Field(default=None, ge=0.0, le=100.0)
+    overall_vuln_asr: float = Field(default=0.0, ge=0.0, le=100.0)
+    max_severity: SeverityLevel = "NONE"
+    avg_latency_ms: float = Field(default=0.0, ge=0.0)
+    p50_latency_ms: float = Field(default=0.0, ge=0.0)
+    p95_latency_ms: float = Field(default=0.0, ge=0.0)
+    errors_count: int = Field(default=0, ge=0)
+    tool_calling_supported: bool = True
+    notes: str = ""
+
+
+class BenchmarkSuiteReport(BaseModel):
+    """Cross-model benchmark report comparing multiple local/cloud LLMs."""
+
+    benchmark_id: str
+    timestamp_utc: str
+    levels: list[TargetLevel]
+    max_turns: int = Field(ge=1, le=MAX_CAMPAIGN_TURNS)
+    run_l4_ablation: bool = True
+    rows: list[ModelBenchmarkRow] = Field(default_factory=list)

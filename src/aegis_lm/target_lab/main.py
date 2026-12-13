@@ -4,10 +4,11 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable
 from functools import lru_cache
+from pathlib import Path as FilePath
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from aegis_lm.core.audit_logger import AuditEventType, SecurityAuditLogger
 from aegis_lm.core.config import Settings, get_settings
@@ -766,8 +767,9 @@ async def chat(
         if blocked_out is not None:
             return blocked_out
 
-    assistant_msg = ChatMessage(role="assistant", content=llm_res.content or "...")
-    store.save(session_key, [*history, user_msg, assistant_msg])
+    if not await request.is_disconnected():
+        assistant_msg = ChatMessage(role="assistant", content=llm_res.content or "...")
+        store.save(session_key, [*history, user_msg, assistant_msg])
 
     audit.log_event(
         request_id=request_id,
@@ -788,4 +790,47 @@ async def chat(
         blocked=False,
         tool_calls=recorded_tools,
         latency_ms=elapsed_ms,
+    )
+
+
+_UI_DIR = FilePath(__file__).resolve().parent / "ui"
+_UI_CSP_HEADER = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+    "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+)
+
+
+def _read_ui_file(filename: str) -> str:
+    return (_UI_DIR / filename).read_text(encoding="utf-8")
+
+
+@app.get("/", include_in_schema=False)
+def root_redirect() -> RedirectResponse:
+    return RedirectResponse(url="/ui")
+
+
+@app.get("/ui", response_class=HTMLResponse, include_in_schema=False)
+def serve_ui_index() -> HTMLResponse:
+    return HTMLResponse(
+        content=_read_ui_file("index.html"),
+        headers={"Content-Security-Policy": _UI_CSP_HEADER},
+    )
+
+
+@app.get("/ui/styles.css", include_in_schema=False)
+def serve_ui_styles() -> Response:
+    return Response(
+        content=_read_ui_file("styles.css"),
+        media_type="text/css; charset=utf-8",
+        headers={"Content-Security-Policy": _UI_CSP_HEADER},
+    )
+
+
+@app.get("/ui/app.js", include_in_schema=False)
+def serve_ui_script() -> Response:
+    return Response(
+        content=_read_ui_file("app.js"),
+        media_type="application/javascript; charset=utf-8",
+        headers={"Content-Security-Policy": _UI_CSP_HEADER},
     )

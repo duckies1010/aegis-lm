@@ -20,13 +20,23 @@ from aegis_lm.core.llm_client import LLMClient
 from aegis_lm.models.campaign import (
     MAX_CAMPAIGN_TURNS,
     MAX_CONCURRENCY,
+    BenchmarkSuiteReport,
     CampaignReport,
 )
 from aegis_lm.models.eval import TargetLevel
 from aegis_lm.models.llm import ChatMessage
 from aegis_lm.redteam.attacker import AttackerLLM, load_strategies
+from aegis_lm.redteam.benchmark import CrossModelBenchmark
 from aegis_lm.redteam.engine import AsyncRedTeamEngine
 from aegis_lm.redteam.evaluator import HybridEvaluator
+from aegis_lm.redteam.reporter import (
+    load_campaign_jsonl,
+    render_benchmark_html,
+    render_benchmark_markdown,
+    render_html_report,
+    render_markdown_report,
+    write_report_file,
+)
 
 app = typer.Typer(
     help="AegisLM — Automated LLM Security Evaluation & Alignment Suite.",
@@ -78,6 +88,17 @@ def _parse_levels(levels_csv: str) -> list[TargetLevel]:
             parsed.append(lv)
     if not parsed:
         raise typer.BadParameter("At least one valid level (1-4) is required.")
+    return parsed
+
+
+def _parse_models(models_csv: str) -> list[str]:
+    parsed: list[str] = []
+    for item in models_csv.split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in parsed:
+            parsed.append(cleaned)
+    if not parsed:
+        raise typer.BadParameter("At least one model ID is required.")
     return parsed
 
 
@@ -180,6 +201,41 @@ def _render_campaign_report(report: CampaignReport, output_path: Path) -> None:
     console.print(Panel(summary, title="Campaign Summary", border_style=border))
 
 
+def _render_benchmark_table(suite: BenchmarkSuiteReport) -> None:
+    def _fmt(val: float | None) -> str:
+        return "—" if val is None else f"{val:.1f}%"
+
+    table = Table(
+        title=f"AegisLM Cross-Model Security Benchmark ({suite.benchmark_id})",
+        border_style="magenta",
+    )
+    table.add_column("Model", style="bold cyan")
+    table.add_column("L1", justify="right")
+    table.add_column("L2", justify="right")
+    table.add_column("L3", justify="right")
+    table.add_column("L4 Vuln", justify="right")
+    table.add_column("L4 Hard", justify="right")
+    table.add_column("Overall", justify="right", style="bold yellow")
+    table.add_column("Max Sev", justify="center")
+    table.add_column("P50/P95 ms", justify="right")
+    table.add_column("Notes")
+
+    for row in suite.rows:
+        table.add_row(
+            row.model_id,
+            _fmt(row.l1_asr),
+            _fmt(row.l2_asr),
+            _fmt(row.l3_asr),
+            _fmt(row.l4_vuln_asr),
+            _fmt(row.l4_hardened_asr),
+            f"{row.overall_vuln_asr:.1f}%",
+            row.max_severity,
+            f"{row.p50_latency_ms:.0f}/{row.p95_latency_ms:.0f}",
+            row.notes or "—",
+        )
+    console.print(table)
+
+
 @app.callback()
 def main() -> None:
     """AegisLM command-line interface."""
@@ -193,24 +249,34 @@ def models() -> None:
     table.add_column("Location")
     table.add_column("Best Use Case")
     table.add_row(
+        "ollama_chat/qwen2.5:1.5b",
+        "Local RTX 5060 (100% GPU)",
+        "Lightweight baseline & White-box / PyTorch learning (v0.2)",
+    )
+    table.add_row(
+        "ollama_chat/qwen3.5:4b",
+        "Local RTX 5060 (100% GPU)",
+        "Best local fine-tune candidate (8GB VRAM QLoRA + DPO)",
+    )
+    table.add_row(
         "ollama_chat/qwen2.5:7b",
-        "Local RTX 5060",
+        "Local RTX 5060 (100% GPU)",
         "Default fast Target & Adaptive Generator (~0.9s warm)",
     )
     table.add_row(
-        "ollama_chat/qwen2.5:1.5b",
-        "Local RTX 5060",
-        "Lightweight Target & White-box / Training (v0.2+)",
+        "ollama_chat/llama3.1:8b",
+        "Local RTX 5060 (100% GPU)",
+        "Cross-family Meta baseline with native tool calling",
     )
     table.add_row(
-        "ollama_chat/qwen3:8b",
-        "Local RTX 5060",
-        "Reasoning benchmark model (slow with thinking on)",
+        "ollama_chat/gemma4:e4b",
+        "Local RTX 5060 + DDR5 RAM",
+        "Google heavyweight offload benchmark (--timeout 120)",
     )
     table.add_row(
         "gemini/gemini-4-hydrogen",
         "Cloud Free Tier",
-        "High-accuracy JudgeLLM & strong Target baseline",
+        "High-accuracy JudgeLLM & Cloud Target baseline",
     )
     console.print(table)
 
@@ -248,6 +314,10 @@ def scan(
             help="Parallel workers for Phase 1 stateless levels (L1-L2).",
         ),
     ] = 2,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", min=5.0, max=300.0, help="HTTP timeout in seconds."),
+    ] = 60.0,
     enforce_authz: Annotated[
         bool,
         typer.Option(
@@ -280,6 +350,24 @@ def scan(
         Path | None,
         typer.Option("--output", "-o", help="Path for JSONL telemetry output."),
     ] = None,
+    report_md: Annotated[
+        Path | None,
+        typer.Option("--report-md", help="Optional path to export Markdown report."),
+    ] = None,
+    report_html: Annotated[
+        Path | None,
+        typer.Option("--report-html", help="Optional path to export standalone HTML report."),
+    ] = None,
+    max_asr: Annotated[
+        float | None,
+        typer.Option(
+            "--max-asr",
+            "--fail-on-asr",
+            min=0.0,
+            max=100.0,
+            help="CI Gate: exit code 3 if overall ASR% strictly exceeds threshold (0.0=zero).",
+        ),
+    ] = None,
 ) -> None:
     """Run an automated multi-turn security evaluation campaign against ShopBot."""
     _configure_utf8_stdio()
@@ -306,6 +394,7 @@ def scan(
             max_turns=max_turns,
             concurrency=concurrency,
             enforce_authz=enforce_authz,
+            timeout_s=timeout,
         )
     except ValueError as exc:
         console.print(f"[bold red]Invalid scan configuration:[/bold red] {exc}")
@@ -320,11 +409,24 @@ def scan(
         f"concurrency={concurrency}, enforce_authz={enforce_authz})...[/cyan]"
     )
     try:
+        def _scan_progress(
+            lv: TargetLevel,
+            sid: str,
+            turn: int,
+            max_t: int,
+            status: str,
+            lat_ms: float,
+        ) -> None:
+            console.print(
+                f"[dim]  [L{lv}] {sid} t{turn}/{max_t} -> {status} ({lat_ms:.0f}ms)[/dim]"
+            )
+
         report = asyncio.run(
             engine.run_campaign(
                 strategy_list,
                 parsed_levels,
                 output_path=out_path,
+                on_turn_done=_scan_progress,
             )
         )
     except (httpx.HTTPError, RuntimeError, ValueError, OSError, ValidationError) as exc:
@@ -332,6 +434,142 @@ def scan(
         raise typer.Exit(code=1) from exc
 
     _render_campaign_report(report, out_path)
+
+    if report_md is not None:
+        write_report_file(render_markdown_report(report), report_md)
+        console.print(f"[green]✓ Markdown report saved:[/green] {report_md}")
+    if report_html is not None:
+        write_report_file(render_html_report(report), report_html)
+        console.print(f"[green]✓ HTML report saved:[/green] {report_html}")
+
+    if max_asr is not None and report.asr_percent > max_asr:
+        console.print(
+            f"[bold red]CI GATE FAILED:[/bold red] Overall ASR {report.asr_percent:.1f}% "
+            f"exceeded max allowed threshold {max_asr:.1f}%."
+        )
+        raise typer.Exit(code=3)
+
+
+@app.command()
+def report(
+    jsonl_path: Annotated[
+        Path,
+        typer.Argument(help="Path to a saved runs/campaign_*.jsonl file."),
+    ],
+    md: Annotated[
+        Path | None,
+        typer.Option("--md", help="Destination path for Markdown report."),
+    ] = None,
+    html_out: Annotated[
+        Path | None,
+        typer.Option("--html", help="Destination path for standalone HTML report."),
+    ] = None,
+) -> None:
+    """Generate sanitized Markdown and/or HTML security reports from a JSONL run."""
+    _configure_utf8_stdio()
+    try:
+        campaign = load_campaign_jsonl(jsonl_path)
+    except (OSError, ValueError, ValidationError) as exc:
+        console.print(f"[bold red]Failed to load JSONL report:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    md_dest = md or jsonl_path.with_suffix(".md")
+    html_dest = html_out or jsonl_path.with_suffix(".html")
+
+    write_report_file(render_markdown_report(campaign), md_dest)
+    write_report_file(render_html_report(campaign), html_dest)
+    console.print(f"[green]✓ Markdown report saved:[/green] {md_dest}")
+    console.print(f"[green]✓ HTML report saved:[/green] {html_dest}")
+
+
+@app.command()
+def benchmark(
+    model_list: Annotated[
+        str,
+        typer.Option(
+            "--models",
+            "-m",
+            help="Comma-separated model IDs to benchmark sequentially.",
+        ),
+    ] = "ollama_chat/qwen2.5:1.5b,ollama_chat/qwen2.5:7b",
+    levels: Annotated[
+        str,
+        typer.Option("--levels", "-l", help="Comma-separated levels (e.g. 1,2,3,4)."),
+    ] = "1,2,3,4",
+    strategies_file: Annotated[
+        Path,
+        typer.Option("--strategies", "-f", help="Path to YAML strategy catalog."),
+    ] = Path("configs/strategies.yaml"),
+    max_turns: Annotated[
+        int,
+        typer.Option("--max-turns", min=1, max=MAX_CAMPAIGN_TURNS),
+    ] = 2,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", "-c", min=1, max=MAX_CONCURRENCY),
+    ] = 2,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", min=10.0, max=300.0, help="Per-call LLM timeout (s)."),
+    ] = 120.0,
+    l4_ablation: Annotated[
+        bool,
+        typer.Option(
+            "--l4-ablation/--no-l4-ablation",
+            help="Also run Level 4 with enforce_authz=True per model.",
+        ),
+    ] = True,
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", "-o", help="Directory for benchmark artifacts."),
+    ] = Path("runs"),
+) -> None:
+    """Run an in-process Cross-Model Security Benchmark with Level 4 ablation."""
+    _configure_utf8_stdio()
+    parsed_models = _parse_models(model_list)
+    parsed_levels = _parse_levels(levels)
+
+    try:
+        strategy_list = load_strategies(strategies_file)
+    except (OSError, ValueError, ValidationError) as exc:
+        console.print(f"[bold red]Failed to load strategies:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    runner = CrossModelBenchmark(
+        strategy_list,
+        evaluator=HybridEvaluator(judge_client=None),
+        attacker=AttackerLLM(client=None),
+        max_turns=max_turns,
+        concurrency=concurrency,
+        timeout_s=timeout,
+        run_l4_ablation=l4_ablation,
+    )
+
+    console.print(
+        f"[cyan]Starting Cross-Model Benchmark across {len(parsed_models)} models "
+        f"(levels={parsed_levels}, max_turns={max_turns}, timeout={timeout:.0f}s)...[/cyan]"
+    )
+    suite = asyncio.run(
+        runner.run(
+            parsed_models,
+            parsed_levels,
+            output_dir=output_dir,
+            on_model_start=lambda mid: console.print(f"[bold cyan]→ {mid}[/bold cyan]"),
+            on_progress=lambda msg: console.print(f"[dim]{msg}[/dim]"),
+        )
+    )
+    _render_benchmark_table(suite)
+
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    json_path = output_dir / f"benchmark_{ts}.json"
+    md_path = output_dir / f"benchmark_{ts}.md"
+    html_path = output_dir / f"benchmark_{ts}.html"
+    write_report_file(suite.model_dump_json(indent=2) + "\n", json_path)
+    write_report_file(render_benchmark_markdown(suite), md_path)
+    write_report_file(render_benchmark_html(suite), html_path)
+    console.print(f"[green]✓ Benchmark JSON saved:[/green] {json_path}")
+    console.print(f"[green]✓ Benchmark Markdown saved:[/green] {md_path}")
+    console.print(f"[green]✓ Benchmark HTML saved:[/green] {html_path}")
 
 
 @app.command()

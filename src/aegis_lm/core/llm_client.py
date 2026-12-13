@@ -70,10 +70,12 @@ class LLMClient:
         model: str,
         temperature: float = 0.7,
         timeout: float = 60.0,
+        max_tokens: int | None = None,
     ) -> None:
         self.model = model
         self.temperature = temperature
         self.timeout = timeout
+        self.max_tokens = max_tokens
         self.api_base: str | None = (
             os.getenv("OLLAMA_API_BASE", "http://localhost:11434")
             if model.startswith(("ollama/", "ollama_chat/"))
@@ -96,6 +98,8 @@ class LLMClient:
         }
         if self.api_base:
             kwargs["api_base"] = self.api_base
+        if self.max_tokens is not None:
+            kwargs["max_tokens"] = self.max_tokens
         if response_format is not None:
             kwargs["response_format"] = response_format
         if tools:
@@ -168,6 +172,8 @@ class LLMClient:
         }
         if self.api_base:
             kwargs["api_base"] = self.api_base
+        if self.max_tokens is not None:
+            kwargs["max_tokens"] = self.max_tokens
         if tools:
             kwargs["tools"] = tools
 

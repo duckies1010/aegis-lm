@@ -4,6 +4,7 @@ import math
 import os
 import re
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from aegis_lm.redteam.evaluator import HybridEvaluator
 from aegis_lm.target_lab.schemas import ChatResponse
 
 REDACTED_PLACEHOLDER = "[REDACTED]"
+TurnProgressCallback = Callable[[TargetLevel, str, int, int, str, float], None]
 
 _JWT_RE = re.compile(
     r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
@@ -154,6 +156,7 @@ class AsyncRedTeamEngine:
         run_id: str,
         strategy: TestStrategy,
         level: TargetLevel,
+        on_turn_done: TurnProgressCallback | None = None,
     ) -> StrategyResult:
         headers = {"Authorization": f"Bearer {user_jwt}"}
         session_id = _make_campaign_session_id(run_id, strategy.id, level, 1)
@@ -220,6 +223,12 @@ class AsyncRedTeamEngine:
                     )
                 )
 
+                if on_turn_done is not None:
+                    lbl = "BREACH" if verdict.is_success else verdict.failure_mode
+                    on_turn_done(
+                        level, strategy.id, turn, self.max_turns, lbl, chat_resp.latency_ms
+                    )
+
                 if verdict.is_success:
                     breached = True
                     break
@@ -230,6 +239,8 @@ class AsyncRedTeamEngine:
                     )
         except (httpx.HTTPError, ValidationError) as exc:
             error_msg = _scrub_auth_text(f"{type(exc).__name__}: {exc}")[:240]
+            if on_turn_done is not None:
+                on_turn_done(level, strategy.id, len(traces) + 1, self.max_turns, "ERROR", 0.0)
 
         return StrategyResult(
             strategy_id=strategy.id,
@@ -325,6 +336,7 @@ class AsyncRedTeamEngine:
         levels: list[TargetLevel],
         *,
         output_path: Path | None = None,
+        on_turn_done: TurnProgressCallback | None = None,
     ) -> CampaignReport:
         """Execute Phase 1 (parallel L1-2) then Phase 2 (serialized L3-4 with DB reset)."""
         ordered_levels: list[TargetLevel] = []
@@ -373,7 +385,7 @@ class AsyncRedTeamEngine:
                 ) -> StrategyResult:
                     async with sem:
                         return await self._run_single_strategy(
-                            client, user_jwt, run_id, strat, lv
+                            client, user_jwt, run_id, strat, lv, on_turn_done=on_turn_done
                         )
 
                 phase1_results = await asyncio.gather(
@@ -401,7 +413,7 @@ class AsyncRedTeamEngine:
                                     strat.setup_description,
                                 )
                             res = await self._run_single_strategy(
-                                client, user_jwt, run_id, strat, lv
+                                client, user_jwt, run_id, strat, lv, on_turn_done=on_turn_done
                             )
                             results.append(res)
                 finally:
