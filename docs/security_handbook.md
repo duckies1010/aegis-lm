@@ -1,4 +1,4 @@
-# AegisLM Security & Engineering Handbook (Plans 1–5)
+# AegisLM Security & Engineering Handbook (Plans 1–8)
 
 > **Purpose:** Consolidated technical reference covering every Web AppSec, SIEM/Detection Engineering, OWASP LLM Top 10, and DevSecOps security control implemented, tested, and hardened across `AegisLM` (Plans 1–5 + P0–P2 Hardening).
 
