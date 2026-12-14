@@ -96,3 +96,23 @@
 - **CSPRNG Jitter (`Bandit S311`):** Random timing jitter uses OS-backed CSPRNG (`secrets.randbelow`) rather than Mersenne Twister (`random` / `MT19937`, whose 624-word internal state is recoverable from observed outputs).
 - **External Zero-Oracle vs. Internal SIEM Visibility:** When `AEGIS_UNIFORM_BLOCK_MESSAGE=true`, Input and Output blocks emit byte-for-byte identical external `reply`, `block_reason`, and post-padding `latency_ms`, while SIEM audit logs retain full internal visibility (`GUARDRAIL_INPUT_BLOCKED` vs. `GUARDRAIL_OUTPUT_BLOCKED`, rule IDs, leaked asset IDs, and pre-padding `raw_latency_ms`).
 - **Static Offline Calibration (Anti-Adaptive Poisoning):** Timing floors (`AEGIS_MIN_BLOCK_DELAY_MS` + `AEGIS_BLOCK_JITTER_MS`) are configured statically via `.env` from offline benchmark `P50/P95` latency telemetry (`CampaignReport`) rather than dynamically adapted from live user traffic, avoiding *Adaptive Parameter Poisoning*.
+
+---
+
+## 6. Report Security, Web UI CSP & Container Hardening (Plan 7 & Plan 8)
+
+### 6.1 Context-Aware Output Encoding (`src/aegis_lm/redteam/reporter.py`)
+- **Stored XSS Prevention (`OWASP LLM05`):** All untrusted telemetry fields (`prompt`, `reply`, `target_url`, `strategy_id`, `error`) are encoded with `html.escape(..., quote=True)` prior to HTML interpolation, paired with an offline `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">` header and pure inline SVG charts (zero JS, zero external CDN egress).
+- **Markdown Injection & Fence Breakout Prevention:** `_safe_md_codeblock()` neutralizes both backtick (`` `{3,} ``) and tilde (`~{3,}`) fence runs so untrusted replies cannot close fenced blocks to inject live phishing links or zero-click tracking images (`![px](https://...)`). `_safe_md_cell()` collapses newlines (`\r\n`) and escapes `|`, `<`, `>` to prevent Markdown table breakout.
+- **Data Minimization:** Shareable reports include executive metrics plus `<= 300`-char excerpts of `BREACH` cases only (`0o600` perms), keeping full forensic transcripts in git-ignored `runs/*.jsonl`.
+
+### 6.2 ShopBot Market Web UI Hardening (`src/aegis_lm/target_lab/ui/`, `main.py`)
+- **Zero DOM XSS:** Frontend JavaScript renders all API responses exclusively through `document.createElement()` + `.textContent` — zero `innerHTML`, `insertAdjacentHTML`, or `eval`.
+- **Strict Content-Security-Policy:** Externalized `/ui/app.js` and `/ui/styles.css` served via three fixed routes (zero dynamic path parameters -> zero Path Traversal) under:
+  `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` (zero `'unsafe-inline'`).
+- **Ephemeral Client Token Storage:** Sandbox JWTs live solely in a private JS closure variable (never `localStorage`, `sessionStorage`, or cookies). Client-side cancellation via `AbortController` is paired with backend `await request.is_disconnected()` checks before persisting session history.
+
+### 6.3 CIS Docker Benchmark Container Hardening (`Dockerfile`, `docker-compose.yml`, `.dockerignore`)
+- **Layer Secret Hygiene:** `.dockerignore` excludes `.env`, `.git`, `logs/`, and `runs/` prior to build context upload, preventing secrets from lingering in intermediate OverlayFS layers.
+- **Multi-Stage Minimal Runtime:** Stage 1 installs locked production dependencies (`uv sync --locked --no-dev --no-editable`); Stage 2 copies only `/app/.venv` and `/app/configs` into `python:3.12-slim-bookworm` without build/dev tooling or `curl` (stdlib `HEALTHCHECK`, exec-form `CMD`).
+- **Runtime Least Privilege:** Non-root `USER aegis` (`UID 10001`), loopback-only port binding (`127.0.0.1:8000:8000`), `read_only: true` root filesystem with `tmpfs` `/tmp` (`noexec,nosuid`), named volume `aegis_logs` (preventing host UID mismatch), `cap_drop: [ALL]`, `no-new-privileges:true`, Cgroup limits (`mem_limit: 1g`, `cpus: 2.0`, `pids_limit: 128`), and `DOCKER_OLLAMA_API_BASE` isolation from host `.env`.

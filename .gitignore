@@ -14,3 +14,7 @@ runs/
 *.jsonl
 .vscode/
 logs/
+
+# Coverage artifacts
+.coverage
+.coverage.*

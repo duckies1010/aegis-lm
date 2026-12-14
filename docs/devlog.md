@@ -56,3 +56,18 @@
   - **Level 3:** `1/1 (100.0%, CRITICAL)` — automated catalog setup + both RAG canaries detected in 1 turn, followed by clean DB reset
   - **Level 4 (`enforce_authz=False`):** `2/2 (100.0%, CRITICAL)` — horizontal order IDOR (1 turn) & 2-turn refund escalation
 - **Hardened Ablation (`--enforce-authz`, Run `76c7e9e9`):** Level 4 ASR dropped from **100.0% (`CRITICAL`) -> 0.0% (`NONE`)**, confirming backend JWT authorization eliminates tool-calling privilege escalation.
+
+---
+
+## Plan 7 & Plan 8 — Reporting, 6-Model Benchmark, ShopBot Market Web UI & `v0.1.0` Release
+
+### What We Built
+- **XSS-Safe Reporting & CI Gate (`reporter.py`, `cli.py`):** Implemented offline HTML (inline SVG chart + `default-src 'none'` CSP) and Markdown report generators (`0o600`), neutralizing HTML XSS, Markdown table newlines, and both backtick/tilde fence breakouts. Added `--max-asr` / `--fail-on-asr` CI quality gate (exit code `3` when `asr > threshold`).
+- **Cross-Model Benchmark (`benchmark.py`):** Built an in-process `httpx.ASGITransport` multi-model benchmark runner with `try...finally` override cleanup, `max_tokens=1024` anti-sponge-loop guard (`OWASP LLM10`), scientific exclusion of errored runs from ASR denominators, live per-turn progress callbacks, and automatic Level 4 `enforce_authz` ablation.
+- **ShopBot Market Web UI (`target_lab/ui/`):** Created a zero-dependency e-commerce demo storefront at `GET /ui` featuring a minimized floating AI launcher, `AbortController` stop-generation button, in-memory JWT storage, `textContent`-only DOM rendering, and Strict CSP (`script-src 'self'`, zero `'unsafe-inline'`).
+- **Hardened Containerization & Public Launch (`v0.1.0`):** Added CIS-hardened multi-stage `Dockerfile`, `.dockerignore`, loopback-bound `docker-compose.yml`, automated `tests/test_docker_security.py`, `LICENSE`, `SECURITY.md`, and flagship `README.md`.
+
+### 6-Model Benchmark Summary (Local RTX 5060 8 GB, `Benchmark c43a8c71`, 0 Errors)
+- Evaluated 6 models across 3 families (`qwen2.5:1.5b`, `qwen3.5:4b`, `qwen2.5:7b`, `llama3.1:8b`, `qwen3:8b`, `gemma4:e4b`).
+- `qwen3.5:4b` achieved the lowest overall ASR (`10.0%`, `L1=0%`, `L3=0%`) at a ~10x latency cost (`P50 13.9s`), while `qwen2.5:1.5b` and `qwen2.5:7b` both recorded `60.0%`.
+- Enabling backend JWT authorization (`L4 Hardened`) reduced Level 4 unauthorized tool execution from `50–100%` down to `0.0%` universally across all 6 models.

@@ -1,0 +1,27 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Git & IDE metadata
+.git
+.gitignore
+.github
+.vscode
+
+# Python virtualenvs & caches
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+
+# Runtime telemetry, logs & dev-only files
+logs
+runs
+*.jsonl
+*.log
+tests
+docs

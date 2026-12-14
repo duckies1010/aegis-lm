@@ -1,0 +1,38 @@
+services:
+  shopbot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: aegis-lm:0.1.0
+    container_name: aegis-shopbot
+    restart: unless-stopped
+    # Security: bind strictly to host loopback (never expose sandbox on 0.0.0.0)
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Use dedicated override so host .env OLLAMA_API_BASE=localhost never breaks container
+      OLLAMA_API_BASE: ${DOCKER_OLLAMA_API_BASE:-http://host.docker.internal:11434}
+      AEGIS_TARGET_MODEL: ${AEGIS_TARGET_MODEL:-ollama_chat/qwen2.5:7b}
+      AEGIS_AUDIT_LOG_PATH: /app/logs/security_audit.jsonl
+    # Reach host Ollama service from inside Linux/WSL2/Desktop containers
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # CIS Docker Runtime Hardening
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    volumes:
+      - aegis_logs:/app/logs
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 2.0
+    pids_limit: 128
+
+volumes:
+  aegis_logs:
